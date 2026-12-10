@@ -1,5 +1,10 @@
 import { prisma } from "../db";
 import { logger } from "../logger";
+import { sourceName } from "../sources/catalog";
+import { AUTOPILOT_MODES, type AutopilotMode } from "./autopilot-modes";
+import { whyNoDestination } from "../site/study-destination";
+import type { PortfolioStudy } from "../site/study";
+import { isEvidenceKind, kindLabel, sectionForEvidence } from "./sections";
 
 /**
  * Autopilot — how much the system does without the member present.
@@ -12,26 +17,10 @@ import { logger } from "../logger";
  * recommended. Everything else still queues for review.
  */
 
-export type AutopilotMode = "auto" | "review" | "draft";
+export { AUTOPILOT_MODES, type AutopilotMode };
 
-export const AUTOPILOT_MODES: { value: AutopilotMode; label: string; blurb: string }[] = [
-  {
-    value: "auto",
-    label: "Auto-publish",
-    blurb:
-      "High-confidence discoveries publish themselves and reach your website. Anything the curator is unsure about still waits for you.",
-  },
-  {
-    value: "review",
-    label: "Review first",
-    blurb: "Everything is prepared and scored, and nothing goes live until you approve it. The default.",
-  },
-  {
-    value: "draft",
-    label: "Draft only",
-    blurb: "Keep discovering and curating, but never change your live website. Delivery is paused.",
-  },
-];
+/** Best first, a few a day: a site should grow, not change overnight. */
+export const AUTOMATIC_PER_DAY = 3;
 
 export function isAutopilotMode(value: string): value is AutopilotMode {
   return value === "auto" || value === "review" || value === "draft";
@@ -86,6 +75,38 @@ export function shouldAutoPublish(
 }
 
 /**
+ * The wording that goes on someone's public portfolio.
+ *
+ * Rule-based curations written before 10 Dec 2026 mixed notes about the score
+ * ("Public repository with 0 stars") into these fields. Items still waiting for
+ * review carry that text, so it is removed here as well as at the source.
+ */
+export function publicText(
+  evidence: { kind: string; sourceType: string; title: string; summary: string | null; payload: unknown },
+  curation: { model: string; whyItMatters: string; suggestedDescription: string; potentialImpact: string } | null
+) {
+  const summary = evidence.summary?.trim() ?? "";
+  let description = curation?.suggestedDescription.trim() ?? "";
+  let impact = curation?.potentialImpact.trim() ?? "";
+  if (curation?.model.startsWith("heuristic")) {
+    impact = "";
+    if (curation.whyItMatters && description.endsWith(curation.whyItMatters)) {
+      description = description.slice(0, -curation.whyItMatters.length).trim();
+    }
+  }
+  return { summary, description: description || summary || plainDescription(evidence), impact: impact || null };
+}
+
+/** Never empty: a website whose entries all have a description rejects one without. */
+function plainDescription({ kind, sourceType, title, payload }: Parameters<typeof publicText>[0]) {
+  if (kind === "contribution") return title;
+  const label = isEvidenceKind(kind) ? kindLabel(kind, payload) : "Work";
+  const issuer = (payload as { issuer?: unknown } | null)?.issuer;
+  if (typeof issuer === "string" && issuer.trim()) return `${label}, ${issuer.trim()}`;
+  return sourceType === "manual" ? label : `${label} on ${sourceName(sourceType, payload)}`;
+}
+
+/**
  * Turn approved evidence into a published portfolio item.
  *
  * Shared by the review action and by autopilot so the two paths cannot drift —
@@ -100,8 +121,7 @@ export async function publishEvidence(userId: string, evidenceId: string) {
   if (!evidence) return null;
 
   const title = evidence.curation?.suggestedTitle || evidence.title;
-  const summary = evidence.summary || evidence.curation?.whyItMatters || "";
-  const description = evidence.curation?.suggestedDescription || summary;
+  const { summary, description, impact } = publicText(evidence, evidence.curation);
   const skills = (evidence.curation?.skills as string[]) || [];
 
   await prisma.evidence.update({ where: { id: evidence.id }, data: { status: "approved" } });
@@ -115,42 +135,65 @@ export async function publishEvidence(userId: string, evidenceId: string) {
       summary,
       description,
       skills,
-      impact: evidence.curation?.potentialImpact,
+      impact,
       links: evidence.url ? [{ label: "Source", url: evidence.url }] : [],
       published: true,
     },
-    update: { title, summary, description, skills, impact: evidence.curation?.potentialImpact, published: true },
+    update: { title, summary, description, skills, impact, published: true },
   });
 }
 
+/** Waiting items automatic mode would add, best first. With a study, only those the website has a place for. */
+export async function strongestWaiting(userId: string, settings: AutopilotSettings, study?: PortfolioStudy, ids?: string[]) {
+  if (settings.mode !== "auto") return [];
+  const waiting = await prisma.evidence.findMany({
+    where: {
+      userId,
+      status: "pending",
+      ...(ids ? { id: { in: ids } } : {}),
+      curation: {
+        recommendation: "add",
+        significance: { gte: settings.minSignificance },
+        confidence: { gte: settings.minConfidence },
+      },
+    },
+    include: { curation: true },
+    orderBy: [{ curation: { significance: "desc" } }, { curation: { confidence: "desc" } }, { createdAt: "desc" }],
+    take: 50,
+  });
+  return waiting.filter(
+    (item) =>
+      item.curation &&
+      shouldAutoPublish(settings, item.curation) &&
+      !(study && whyNoDestination(study, sectionForEvidence(item)))
+  );
+}
+
 /**
- * Apply autopilot to one just-curated item. Returns true if it published.
- * Never throws into the sync path: a failure here must not fail the sync that
- * discovered the item.
+ * Adds the best of what a scan found, up to the day's allowance, and returns how
+ * many. The mode is read again here because a person can change it mid-scan.
+ * Never throws: a failure must not fail the scan that found the work.
  */
-export async function applyAutopilot(
-  userId: string,
-  evidenceId: string,
-  settings: AutopilotSettings,
-  curation: { recommendation: string; significance: number; confidence: number; uncertainFields: unknown }
-): Promise<boolean> {
-  if (!shouldAutoPublish(settings, curation)) return false;
+export async function addStrongest(userId: string, study?: PortfolioStudy, ids?: string[], allowance?: number): Promise<number> {
+  let added = 0;
   try {
-    const item = await publishEvidence(userId, evidenceId);
-    if (!item) return false;
-    logger.info("autopilot_published", {
-      userId,
-      evidenceId,
-      significance: curation.significance,
-      confidence: curation.confidence,
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { autopilotMode: true, autopilotMinSignificance: true, autopilotMinConfidence: true },
     });
-    return true;
+    if (!user || user.autopilotMode !== "auto") return 0;
+    // 20 hours, so a daily scan that starts a little early still gets its turn.
+    const today = await prisma.portfolioItem.count({
+      where: { userId, createdAt: { gte: new Date(Date.now() - 20 * 3_600_000) }, evidence: { sourceType: { not: "manual" } } },
+    });
+    const left = allowance ?? Math.max(0, AUTOMATIC_PER_DAY - today);
+    for (const { id, curation } of (await strongestWaiting(userId, settingsOf(user), study, ids)).slice(0, left)) {
+      if (!(await publishEvidence(userId, id))) continue;
+      added += 1;
+      logger.info("autopilot_published", { userId, evidenceId: id, significance: curation?.significance, confidence: curation?.confidence });
+    }
   } catch (error) {
-    logger.error("autopilot_publish_failed", {
-      userId,
-      evidenceId,
-      message: error instanceof Error ? error.message : "unknown",
-    });
-    return false;
+    logger.error("autopilot_publish_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
   }
+  return added;
 }

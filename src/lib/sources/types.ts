@@ -8,6 +8,8 @@ export type SourceType =
   | "arxiv"
   | "orcid"
   | "kaggle"
+  | "linkedin"
+  | "workspace"
   | "manual";
 
 export type EvidenceKind =

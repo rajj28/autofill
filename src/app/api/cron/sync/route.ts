@@ -21,6 +21,20 @@ export async function GET(request: NextRequest) {
     where: {
       status: { in: ["connected", "error"] },
       OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: staleBefore } }],
+      AND: [{
+        // Someone's own LinkedIn session is read once a day at most.
+        OR: [
+          { sourceType: { not: "linkedin" } },
+          { lastSyncedAt: null },
+          { lastSyncedAt: { lt: new Date(Date.now() - 20 * 3_600_000) } },
+        ],
+      }, {
+        OR: [
+          { sourceType: { not: "github" } },
+          { lastSyncedAt: { not: null } },
+          { user: { siteTarget: { isNot: null } } },
+        ],
+      }],
     },
     select: { id: true },
     orderBy: { lastSyncedAt: { sort: "asc", nulls: "first" } },

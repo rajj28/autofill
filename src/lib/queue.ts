@@ -36,6 +36,16 @@ export function getSyncQueue() {
 
 export const SITE_QUEUE = "site-publish";
 
+export async function enqueueWorkspaceSync(userId: string, revision: string) {
+  if (inlineSync) {
+    const { syncUserWorkspace } = await import("../workers/syncWorker");
+    return syncUserWorkspace(userId, revision);
+  }
+  const syncQueue = getSyncQueue();
+  const jobId = "workspace-" + userId + "-" + revision + "-" + Math.floor(Date.now() / 60_000);
+  await withTimeout(syncQueue.add("workspace-sync", { userId, revision }, { jobId }), "Workspace sync enqueue");
+}
+
 export function getSiteQueue() {
   if (!siteQueue) {
     siteConnection = createRedis();

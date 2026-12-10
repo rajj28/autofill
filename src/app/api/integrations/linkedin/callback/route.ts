@@ -1,14 +1,15 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import { readOAuthState } from "@/lib/oauth-state";
 import { exchangeCode, LinkedInError } from "@/lib/linkedin/client";
 import { saveLinkedInAccount, scopeCanPublish } from "@/lib/linkedin/account";
+import { workspaceHref } from "@/lib/workspace";
+import { canReadLinkedInPosts } from "@/lib/linkedin/read";
+import { syncLinkedInPosts } from "@/lib/linkedin/sync";
 
 function back(params: Record<string, string>) {
-  const url = new URL(`${env.APP_URL}/app/sources`);
-  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-  return NextResponse.redirect(url);
+  return NextResponse.redirect(new URL(workspaceHref("sources", { ...params, setup: "linkedin" }), env.APP_URL));
 }
 
 export async function GET(request: NextRequest) {
@@ -27,6 +28,15 @@ export async function GET(request: NextRequest) {
     const userId = readOAuthState(state, "linkedin");
     const token = await exchangeCode(code);
     await saveLinkedInAccount(userId, token);
+    if (canReadLinkedInPosts(token.scope)) {
+      after(async () => {
+        try {
+          await syncLinkedInPosts(userId);
+        } catch (error) {
+          logger.error("linkedin_scan_failed", { message: error instanceof Error ? error.message : "LinkedIn scan failed." });
+        }
+      });
+    }
 
     // The member can connect while the LinkedIn app still lacks the Share
     // product. Sign-in succeeds but publishing would 403 later, so say so now.

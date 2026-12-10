@@ -5,6 +5,7 @@ import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import type { PayloadItem, PortfolioPayload } from "../portfolio/payload";
 import { askPortfolio, resolveCitations, toMessages, MAX_MESSAGE_CHARS, MAX_TURNS } from "./portfolio-agent";
 import { searchItems } from "./tools";
+import { answerFromPortfolio } from "./search-answer";
 
 function item(id: string, title: string, skills: string[], summary = ""): PayloadItem {
   return {
@@ -48,6 +49,32 @@ describe("searchItems", () => {
   it("returns nothing for empty or stopword-only queries", () => {
     expect(searchItems(payload, "the of and")).toEqual([]);
   });
+});
+
+describe("answerFromPortfolio", () => {
+  it("answers project questions with excerpts and matching source citations", () => {
+    const result = answerFromPortfolio(payload, "What projects has Ruturaj built with Playwright?");
+    expect(result.answer).toBe("argus: Self-healing UI testing agent");
+    expect(result.citations).toEqual([{ id: "b2", title: "argus", url: items[1].url }]);
+  });
+
+  it("answers overview questions from the published items", () => {
+    expect(answerFromPortfolio(payload, "What projects has Ruturaj built?").citations.map(({ id }) => id)).toEqual([
+      "a1",
+      "b2",
+    ]);
+    expect(answerFromPortfolio(payload, "What skills does Ruturaj have?").answer).toContain("TypeScript, CockroachDB");
+  });
+
+  it.each(["Hi", "What projects use Rust?", "What does Ruturaj know about ancient history?"])(
+    "returns no citations when the portfolio has no evidence for %s",
+    (question) => {
+      expect(answerFromPortfolio(payload, question)).toEqual({
+        answer: "I couldn't find a matching item in this portfolio.",
+        citations: [],
+      });
+    }
+  );
 });
 
 describe("resolveCitations", () => {

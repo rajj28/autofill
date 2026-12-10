@@ -1,6 +1,7 @@
 import { prisma } from "../db";
 import { decryptSecret, encryptSecret } from "../crypto";
 import { fetchProfile, personUrn, type LinkedInToken } from "./client";
+import { canReadLinkedInPosts } from "./read";
 
 /**
  * Persistence for the connected LinkedIn account.
@@ -73,6 +74,12 @@ export async function getPublishCredentials(userId: string) {
     accessToken: decryptSecret(account.encryptedAccessToken),
     authorUrn: account.personUrn,
   };
+}
+
+export async function getPostReadCredentials(userId: string) {
+  const account = await prisma.linkedinAccount.findUnique({ where: { userId } });
+  if (!account || account.expiresAt.valueOf() <= Date.now() || !canReadLinkedInPosts(account.scope)) return null;
+  return { accessToken: decryptSecret(account.encryptedAccessToken), authorUrn: account.personUrn };
 }
 
 export async function recordLinkedInError(userId: string, message: string) {

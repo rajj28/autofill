@@ -14,19 +14,15 @@ export default function Error({ error, retry }: { error: Error & { digest?: stri
   }, [error]);
 
   return (
-    <div className="mx-auto max-w-xl px-5 py-24 text-center">
-      <p className="text-xs uppercase tracking-[0.2em] text-copper-deep">Something broke</p>
-      <h1 className="serif mt-3 text-4xl">This page could not load</h1>
-      <p className="mt-3 text-ink-soft">
-        The failure was logged. Trying again often works if it was a transient database or network problem.
+    <main className="mx-auto max-w-md px-5 py-24">
+      <h1>This page didn’t load</h1>
+      <p className="mt-1 mb-6 text-soft">
+        Try again. If it keeps happening, something is wrong on our side.
+        {error.digest ? ` (Reference ${error.digest})` : ""}
       </p>
-      {error.digest ? <p className="mt-2 text-xs text-ink-soft">Reference: {error.digest}</p> : null}
-      <div className="mt-6 flex justify-center gap-3">
-        <Button onClick={() => retry()}>Try again</Button>
-        <Button variant="ghost" href="/app">
-          Back to overview
-        </Button>
-      </div>
-    </div>
+      <Button type="button" onClick={() => retry()}>
+        Try again
+      </Button>
+    </main>
   );
 }

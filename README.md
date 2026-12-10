@@ -19,7 +19,7 @@ Most tools in this space open with a feature list. Here's the anti-feature list 
 
 **It will not make things up.** No invented download counts, no "increased engagement by 40%", no inferred job titles. If a number isn't in an API response or typed by you, it doesn't appear. The curator marks fields it's unsure about, and uncertain items never auto-publish.
 
-**It will not scrape.** Every connector uses a documented public API. When a platform closes theirs, the connector dies and we say so in the UI. There's a test that fails the build if a source is listed as working but has no adapter behind it — because that exact rot already happened once, and we'd rather CI catch it than a user.
+**It will not scrape, with one opt-in exception.** Every connector uses a documented public API, except reading your own LinkedIn profile and posts, which borrows your browser session, is against LinkedIn's terms, and is off unless you turn it on. When a platform closes theirs, the connector dies and we say so in the UI. There's a test that fails the build if a source is listed as working but has no adapter behind it — because that exact rot already happened once, and we'd rather CI catch it than a user.
 
 **It will not rewrite your app.** It appends rows to your content. It does not touch your components, routes, styles, or build config. More on why below, because this is the part everyone gets wrong.
 
@@ -57,15 +57,15 @@ Open <http://localhost:3000>, make an account, connect GitHub with a personal ac
 ```
 your commits  ┐
 your packages ┤
-your articles ┼──> discover ──> curate ──> [ you approve ] ──┬──> your website
-your papers   ┘     (API)       (score)     or Autopilot     ├──> /p/your-name
+your articles ┼──> discover ──> curate ──> pick the best ────┬──> your website
+your papers   ┘     (API)       (score)     (3 a day)        ├──> /p/your-name
                                                              └──> LinkedIn (optional)
 ```
 
 1. **Discover** — adapters poll official APIs; a GitHub webhook makes pushes near-instant
 2. **Curate** — scores significance, confidence, and relevance to your target role; flags what it can't verify
-3. **Review** — you approve or reject. Or don't, if Autopilot is on
-4. **Deliver** — approved items land on your site, and optionally get shared to LinkedIn
+3. **Decide** — the agent adds the strongest work by itself, says why, and anything can be undone. You can switch it to ask first
+4. **Deliver** — chosen items land on your site, and optionally get shared to LinkedIn
 
 Everything after step 1 runs in a background worker, so nothing blocks on a slow API.
 
@@ -165,20 +165,20 @@ Members of your Provenance never create API keys. **You** register four small ap
 | GitHub (read activity) | OAuth App: callback `$APP_URL/api/integrations/github/callback` | "Connect with GitHub" |
 | GitHub (write to their site repo) | GitHub App: setup URL `$APP_URL/api/integrations/github-app/callback`, tick *Request user authorization during installation*, permissions Contents + Pull requests = read/write | "Install the GitHub App", picks one repo |
 | GitLab | Application: redirect `$APP_URL/api/integrations/gitlab/callback`, scope `read_api` | "Connect with GitLab" |
-| LinkedIn | App with *Sign In with LinkedIn using OpenID Connect* and *Share on LinkedIn*, redirect `$APP_URL/api/integrations/linkedin/callback` | "Connect LinkedIn" (publish only) |
+| LinkedIn | App with *Sign In with LinkedIn using OpenID Connect* and *Share on LinkedIn*, redirect `$APP_URL/api/integrations/linkedin/callback` | "Connect LinkedIn" (publish); Cookie-Editor export (read profile and posts) |
 | npm, PyPI, Dev.to, arXiv, ORCID | Nothing | They type a username or iD, because these read public data |
 
 Two honest limits:
 
 - **Kaggle** has no OAuth, so a member must paste their own Kaggle key. There is no way around that.
-- **LinkedIn** only lets apps post, never read, so it stays a publishing destination.
+- **LinkedIn's public API** only lets apps post, never read. To read your own profile and posts, Autofill imports a Cookie-Editor export of your signed-in linkedin.com session (Sources → LinkedIn). This is against LinkedIn's terms and they may restrict the account, so it is optional and the app says so first. The cookies are encrypted at rest and deleted when you disconnect. Publishing still uses the official OAuth app.
 
 The GitHub App path checks ownership with GitHub (using the member's own authorisation) before it stores an installation id, so one member cannot point their site delivery at another member's repositories.
 
 ---
 ## The AI layer (LangChain + LangGraph)
 
-Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (or pick with `LLM_PROVIDER`). No key means the offline heuristic curator, as before. Any provider failure also falls back to the heuristic, so a sync never stalls on a model outage.
+Set `GROQ_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (or pick with `LLM_PROVIDER`). Groq has a free tier: create a key at console.groq.com/keys, copy it, and run `npm run ai:key`, which checks it and saves it to `.env.local` without printing it. With a key set, chat questions and the list of work found are sent to that provider. No key means the offline heuristic curator, as before. Any provider failure also falls back to the heuristic, so a sync never stalls on a model outage.
 
 **Curation is a LangGraph state machine**, not one prompt:
 
@@ -192,6 +192,10 @@ write -> ground -> verify -> (unsupported claims? revise -> ground) -> finalize
 
 **"Ask my portfolio"** is a tool-calling agent at `POST /api/agent/<slug>`. It searches your published items through read-only tools and answers only from them. Citations are the items it actually retrieved *and* referenced, so an invented id is dropped. It has no write tools and no network tools, hard caps on model and tool calls, a per-IP rate limit, and CORS limited to `AGENT_ALLOWED_ORIGINS`.
 
+With no model configured or when the provider fails, the endpoint returns matching published excerpts with citations. It uses the latest question for this search. `AGENT_ENABLED=false` disables both answer paths.
+
+For the Ruturaj portfolio widget, set `VITE_PROVENANCE_URL` to the Autofill base URL and `VITE_PROVENANCE_SLUG` to the exact public URL slug shown in Autofill Settings. Build the site with those values and include the site's origin in `AGENT_ALLOWED_ORIGINS`. The assistant needs a public portfolio with at least one published item.
+
 ```bash
 curl -X POST https://your-app/api/agent/your-slug \
   -H "content-type: application/json" -H "origin: https://ruturaj.is-a.dev" \
@@ -204,24 +208,27 @@ Tracing: set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` and every graph an
 
 ## Autopilot
 
-Set it in Settings. Three positions:
+The agent decides by default. Change it in Settings, or tell the agent ("ask me first", "do it automatically"). Three positions:
 
 | | Mode | What happens |
 |---|---|---|
-| 🟢 | **Auto-publish** | Good stuff publishes itself and reaches your site |
-| 🟡 | **Review first** | *(default)* Nothing ships without you |
-| 🔴 | **Draft only** | Keep curating, touch nothing live |
+| `auto` | **Let the agent decide** | *(default for new accounts)* The strongest work goes on your site, best first, at most 3 a day |
+| `review` | **Ask me first** | Nothing ships without you |
+| `draft` | **Don’t touch my website** | Keep finding work, change nothing in the repository |
 
-Auto-publish is deliberately fussy. An item only goes out if **all** of:
+Accounts created before this default keep the mode they had.
+
+Automatic adding is deliberately fussy. An item only goes out if **all** of:
 
 - the curator actually recommended it
 - significance >= your threshold (default 70)
 - confidence >= your threshold (default 70)
 - **nothing about it is flagged uncertain**
+- your website has a place for it
 
-That last one is the whole ballgame. Uncertain claims are exactly the ones that shouldn't appear on a real person's portfolio while they're asleep.
+That fourth one is the whole ballgame. Uncertain claims are exactly the ones that shouldn't appear on a real person's portfolio while they're asleep.
 
-Real numbers, from a live sync of 30 Dev.to articles at default thresholds: **7 published themselves, 23 waited for a human.** It's a filter, not a rubber stamp.
+**Undo** takes out exactly the text the agent added, as a new commit, and closes its pull request if it hasn't been merged. If you have edited that entry since, the agent leaves it alone and says so. Work you undo or skip is not added again unless you ask for it.
 
 An unrecognised value in the database reads as `review`. Failing safe is the only acceptable direction to fail.
 
@@ -259,23 +266,35 @@ For all of these: import the item manually. It gets curated and filed exactly li
 
 ## LinkedIn: a one-way street
 
-LinkedIn will let this app **write to your feed** but **not read it**. We can post your new project. We cannot see the post you made yesterday.
+LinkedIn's official API will let this app **write to your feed** but **not read it**. Reading works only through your own browser session, which you paste in yourself.
 
 | | Supported? | Because |
 |---|---|---|
 | Publish a portfolio item as a post | **Yes** | *Share on LinkedIn* is self-serve, grants `w_member_social` |
-| Read your own posts | **No** | Needs `r_member_social` — "restricted, approved partners only" |
-| Read your headline, roles, education, skills | **No** | Sign In with LinkedIn returns your name, picture, locale, email. That's the lot |
+| Read your own public posts | Via your browser session | Opt-in, against LinkedIn's terms. Paste a Cookie-Editor export in Sources, or add a post by hand instead. The public API still cannot read for self-serve apps (`r_member_social` is closed to new requests). |
+| Read your roles, education, certificates, projects, awards, publications | Via your browser session | Same session. Headline, summary and place only fill in what you left blank. Sign In with LinkedIn returns none of this. |
 
-So LinkedIn is a **destination**, not a source. Which turns out fine, because we already know about your new project — we saw the commit. Your LinkedIn history goes in via manual import.
+The session is read when you connect, at most once a day after that, and when you press "Check now". Posts shared with connections only, reposts of other people and expired certificates are left out. These are LinkedIn's internal endpoints (`src/lib/linkedin/cookie-client.ts`), so they can stop working without notice; the Sources page then says what couldn't be read. On a hosted server the requests come from that server's address instead of yours, which makes LinkedIn more likely to end the session.
 
-If some tool claims it auto-imports your LinkedIn profile, it's scraping, and that's against their ToS and your interests.
+LinkedIn identity and sharing can be enabled with a standard OAuth app. The **Member Data Portability (3rd Party)** product is a separate approval process for ongoing reads of posts, experience, education, and certifications for eligible members. See [LinkedIn's product setup](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-3rd-party/) and [regional eligibility](https://www.linkedin.com/help/linkedin/answer/a6214075).
+
+For apps with existing scope access and permission to use posts in portfolios, enable `LINKEDIN_MEMBER_READ=true` and reconnect. The app only imports the connected member's own public posts. For testing, `npm run eval:agents -- --live` evaluates the public GitHub portfolio. Add `--upload` and configure `LANGSMITH_API_KEY` to upload an experiment.
 
 **Setup:** create an app at [linkedin.com/developers](https://www.linkedin.com/developers/apps), add both *Sign In with LinkedIn using OpenID Connect* and *Share on LinkedIn*, set the redirect to `$APP_URL/api/integrations/linkedin/callback`, fill in `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET`.
 
 Nothing posts automatically. You get a draft composed from the item's own facts, you edit it, you press the button. Tokens last about 60 days (refresh tokens are partner-only, sorry), then it asks you to reconnect.
 
 ---
+
+## Workspace API importer
+
+Configure `WORKSPACE_SYNC_BASE_URL` and a separate `ENCRYPTION_SECRET` in `.env`. The provider's HTTPS API must expose `GET <base>/profile` with `{ id, name, headline?, summary?, experience?, certifications? }` and `GET <base>/posts` with `{ posts: [{ id, text, title?, url?, publishedAt? }] }`. Experience and certification entries use `{ title, organization? }`. Configure the two input key names and API headers in `.env.example`. `Authorization` sends the provider key as a bearer credential.
+
+There is no screen for this. A signed-in member's keys are sent to `POST /api/integrations/connect`. Autofill encrypts the selected keys and starts a background sync. The worker checks for due integrations and schedules each successful sync six hours out. For an inline deployment, schedule authorized calls to `/api/cron/workspace-sync` using `CRON_SECRET`.
+
+Synced profiles and posts are indexed in PostgreSQL. New posts are passed to the Judge. An authorization failure marks the integration expired.
+
+The [Chrome extension](extension/README.md) is an earlier experiment and is not used. Do not install it: it sends your profile to `api.myapp.com`, a placeholder domain that belongs to someone else, and it only understands LinkedIn's old page layout.
 
 ## Configuration
 
@@ -289,7 +308,9 @@ Everything lives in `.env`; see `.env.example` for the full list.
 | `AUTH_SECRET`, `APP_ENCRYPTION_KEY`, `CRON_SECRET` | yes | 32+ chars each in production, and not the placeholder |
 | `GITHUB_CLIENT_ID` / `_SECRET` | no | Enables "Connect with GitHub"; a PAT works without it |
 | `LINKEDIN_CLIENT_ID` / `_SECRET` | no | Publishing only |
-| `OPENAI_API_KEY` | no | Without it, the heuristic curator runs. It's fine |
+| `GROQ_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | no | Without one, the heuristic curator runs. It's fine |
+| `AGENT_DAILY_LIMIT` | no | AI answers per member per day (default 60) |
+| `SITE_DELIVERY` | no | On localhost, website changes are only previewed. `live` sends them for real |
 
 `src/lib/env.ts` validates all of it at import. A misconfigured deploy dies at startup with a readable message instead of at 3am with a stack trace.
 

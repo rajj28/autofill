@@ -1,20 +1,23 @@
 "use server";
 
 import { hash } from "bcryptjs";
+import { Prisma } from "@prisma/client";
 import { revalidatePath } from "next/cache";
-import { redirect } from "next/navigation";
+import { after } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireUser } from "@/lib/session";
 import { sealCredentials, ingestItem, runConnectionSync } from "@/lib/sync/engine";
 import { getAdapter } from "@/lib/sources/registry";
 import { enqueueSourceSync, enqueueSitePublish } from "@/lib/queue";
 import { SOURCE_CATALOG } from "@/lib/sources/catalog";
+import { findConnectorSetup } from "@/lib/sources/setup";
+import { findWorkspaceView, workspaceHref } from "@/lib/workspace";
 import type { ConnectionCredentials, EvidenceKind, SourceType } from "@/lib/sources/types";
 import { signIn, signOut } from "@/auth";
 import { rateLimit } from "@/lib/ratelimit";
 import { logger } from "@/lib/logger";
 import { isEvidenceKind } from "@/lib/portfolio/sections";
-import { AUTOPILOT_MODES, isAutopilotMode, publishEvidence } from "@/lib/portfolio/autopilot";
+import { addStrongest, isAutopilotMode, publishEvidence } from "@/lib/portfolio/autopilot";
 import { composePost } from "@/lib/linkedin/compose";
 import { createMemberPost, LinkedInError, MAX_COMMENTARY, type LinkedInVisibility } from "@/lib/linkedin/client";
 import {
@@ -23,13 +26,19 @@ import {
   getPublishCredentials,
   recordLinkedInError,
 } from "@/lib/linkedin/account";
-import { env } from "@/lib/env";
+import {
+  disconnectLinkedInSession,
+  importLinkedInCookies,
+} from "@/lib/linkedin/session";
+import { env, siteDeliveryLive } from "@/lib/env";
 import { headers } from "next/headers";
 import { normalizeFilePath, parseRepoInput, verifyRepoAccess, RepoWriteError } from "@/lib/site/github-repo";
 import { publishToSite } from "@/lib/site/publish";
+import { undoAddition } from "@/lib/site/undo";
 import { detectFramework } from "@/lib/site/detect";
 import { discoverContentSources } from "@/lib/site/content-source";
-import { encryptSecret } from "@/lib/crypto";
+import { refreshPortfolioStudy, studyRepository } from "@/lib/site/study-repository";
+import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { installationToken, resolveRepoToken } from "@/lib/site/github-app";
 
 /**
@@ -82,7 +91,17 @@ export async function signUpAction(formData: FormData) {
     throw error;
   }
 
-  await signIn("credentials", { email, password, redirectTo: "/app" });
+  await signIn("credentials", { email, password, redirectTo: postAuthDestination(formData) });
+}
+
+function postAuthDestination(formData: FormData) {
+  const connector = findConnectorSetup(formData.get("setup"));
+  const view = findWorkspaceView(formData.get("workspaceView")) ?? "overview";
+  return connector ? workspaceHref("sources", { setup: connector.id }) : workspaceHref(view);
+}
+
+function refreshWorkspace() {
+  revalidatePath("/app", "layout");
 }
 
 function isUniqueViolation(error: unknown) {
@@ -100,7 +119,7 @@ export async function signInAction(formData: FormData) {
   // A throttled attempt therefore surfaces as the generic message below, which
   // is also the right answer — it avoids confirming that an account exists.
   try {
-    await signIn("credentials", { email, password, redirectTo: "/app" });
+    await signIn("credentials", { email, password, redirectTo: postAuthDestination(formData) });
   } catch (error) {
     if (typeof error === "object" && error && "digest" in error) throw error;
     return { error: "Invalid email or password." };
@@ -133,7 +152,7 @@ export async function updateProfileAction(formData: FormData) {
       publicPortfolio: formData.get("publicPortfolio") === "on",
     },
   });
-  revalidatePath("/app");
+  refreshWorkspace();
   revalidatePath(`/p/${slug || user.slug}`);
   return { ok: true };
 }
@@ -191,12 +210,22 @@ export async function connectSourceAction(formData: FormData) {
         encryptedCredentials: sealCredentials(credentials),
         status: "connected",
         lastError: null,
+        ...(sourceType === "github" ? { lastSyncedAt: null } : {}),
       },
     });
 
-    await enqueueSourceSync(connection.id, "manual-connect");
-    revalidatePath("/app");
-    revalidatePath("/app/sources");
+    if (sourceType === "github") {
+      after(async () => {
+        try {
+          await enqueueSourceSync(connection.id, "manual-connect");
+        } catch (error) {
+          logger.error("github_connection_sync_failed", { connectionId: connection.id, message: error instanceof Error ? error.message : "unknown" });
+        }
+      });
+    } else {
+      await enqueueSourceSync(connection.id, "manual-connect");
+    }
+    refreshWorkspace();
     return { ok: true };
   } catch (error) {
     return { error: error instanceof Error ? error.message : "Could not connect source." };
@@ -205,9 +234,10 @@ export async function connectSourceAction(formData: FormData) {
 
 export async function disconnectSourceAction(connectionId: string) {
   const user = await requireUser();
-  await prisma.sourceConnection.deleteMany({ where: { id: connectionId, userId: user.id } });
-  revalidatePath("/app/sources");
-  revalidatePath("/app");
+  const connection = await prisma.sourceConnection.findFirst({ where: { id: connectionId, userId: user.id }, select: { sourceType: true } });
+  if (connection?.sourceType === "linkedin") await disconnectLinkedInSession(user.id);
+  else await prisma.sourceConnection.deleteMany({ where: { id: connectionId, userId: user.id } });
+  refreshWorkspace();
 }
 
 export async function syncNowAction(connectionId: string) {
@@ -217,7 +247,7 @@ export async function syncNowAction(connectionId: string) {
   });
   if (!connection) return { error: "Connection not found." };
   await enqueueSourceSync(connection.id, "manual-sync");
-  revalidatePath("/app");
+  refreshWorkspace();
   return { ok: true };
 }
 
@@ -227,9 +257,16 @@ export async function syncNowInlineAction(connectionId: string) {
     where: { id: connectionId, userId: user.id },
   });
   if (!connection) return { error: "Connection not found." };
-  await runConnectionSync(connection.id, "inline-sync");
-  revalidatePath("/app");
-  revalidatePath("/app/discoveries");
+  if (connection.sourceType === "linkedin") {
+    const limit = await rateLimit("linkedin:scan", user.id, 4, 3600);
+    if (!limit.ok) return { error: "LinkedIn was checked a few times already. Try again in an hour." };
+  }
+  try {
+    await runConnectionSync(connection.id, "inline-sync");
+  } catch {
+    // The reason is saved on the connection, and the refreshed page shows it there.
+  }
+  refreshWorkspace();
   return { ok: true };
 }
 
@@ -240,6 +277,11 @@ export async function reviewEvidenceAction(evidenceId: string, decision: "approv
     include: { curation: true },
   });
   if (!evidence) return { error: "Evidence not found." };
+  // Already added: it has to come off the website as well.
+  if (decision === "rejected" && evidence.status === "approved") {
+    const { text, error } = await undoAdditionAction(evidence.id);
+    return error ? { error: text } : { ok: true };
+  }
 
   await prisma.evidence.update({
     where: { id: evidence.id },
@@ -261,20 +303,30 @@ export async function reviewEvidenceAction(evidenceId: string, decision: "approv
   // slow network call and must not sit inside the approval request.
   await enqueueSitePublish(user.id, `review:${decision}`);
 
-  revalidatePath("/app");
-  revalidatePath("/app/reviews");
-  revalidatePath("/app/portfolio");
+  refreshWorkspace();
   revalidatePath(`/p/${user.slug}`);
   return { ok: true };
+}
+
+/** Takes an evidence or portfolio item id. */
+export async function undoAdditionAction(itemId: string) {
+  const user = await requireUser();
+  const result = await undoAddition(user.id, String(itemId));
+  if (!result.error && siteDeliveryLive) await enqueueSitePublish(user.id, "undo");
+  refreshWorkspace();
+  revalidatePath(`/p/${user.slug}`);
+  return result;
 }
 
 export async function updatePortfolioItemAction(formData: FormData) {
   const user = await requireUser();
   const id = String(formData.get("id") || "");
+  const title = String(formData.get("title") || "").trim();
+  if (!title) return { error: "Give it a title." };
   await prisma.portfolioItem.updateMany({
     where: { id, userId: user.id },
     data: {
-      title: String(formData.get("title") || ""),
+      title,
       summary: String(formData.get("summary") || ""),
       description: String(formData.get("description") || ""),
       role: String(formData.get("role") || "") || null,
@@ -283,7 +335,7 @@ export async function updatePortfolioItemAction(formData: FormData) {
     },
   });
   await enqueueSitePublish(user.id, "portfolio-edit");
-  revalidatePath("/app/portfolio");
+  refreshWorkspace();
   revalidatePath(`/p/${user.slug}`);
   return { ok: true };
 }
@@ -302,13 +354,19 @@ export async function importManualEvidenceAction(formData: FormData) {
   const sourceLabel = String(formData.get("sourceLabel") || "manual");
   if (!title) return { error: "Title is required." };
 
-  await ingestItem(
+  if (date && Number.isNaN(Date.parse(date))) return { error: "Enter a valid date." };
+  const site = sourceLabel === "linkedin" && user.autopilotMode === "auto" ? await prisma.siteTarget.findUnique({ where: { userId: user.id } }) : null;
+  if (site?.strategy === "study" && (!/^https:\/\/(www\.)?linkedin\.com\/(posts|feed\/update|pulse)\/.*/i.test(url ?? "") || !summary)) return { error: "Enter the LinkedIn post URL and its text." };
+  const study = site?.strategy === "study" ? await refreshPortfolioStudy(user.id, site) : undefined;
+
+  const externalId = `${sourceLabel}:${title}:${date || "undated"}`;
+  const saved = await ingestItem(
     user.id,
     null,
     {
       sourceType: "manual",
       kind,
-      externalId: `${sourceLabel}:${title}:${date || "undated"}`,
+      externalId,
       url,
       title,
       summary: summary || undefined,
@@ -321,32 +379,77 @@ export async function importManualEvidenceAction(formData: FormData) {
         providedByUser: true,
       },
     },
-    user.targetRole
+    user.targetRole,
+    study ? user : undefined,
+    study
   );
-  revalidatePath("/app/discoveries");
-  revalidatePath("/app/reviews");
-  return { ok: true };
-}
-
-export async function goHome() {
-  redirect("/app");
+  let added = false;
+  if (user.autopilotMode === "auto") {
+    if (sourceLabel === "linkedin") {
+      added = Boolean(saved && (await addStrongest(user.id, study, [saved])));
+    } else {
+      // Typing it in is already the decision, so automatic mode does not ask again.
+      const evidence = await prisma.evidence.findFirst({ where: { userId: user.id, sourceType: "manual", externalId }, select: { id: true } });
+      added = Boolean(evidence && (await publishEvidence(user.id, evidence.id)));
+    }
+    if (added) await enqueueSitePublish(user.id, sourceLabel === "linkedin" ? "autopilot:linkedin-import" : "manual-import");
+  }
+  refreshWorkspace();
+  return { ok: true, autoPublished: added };
 }
 
 
 /* ------------------------------------------------------------------ *
- * LinkedIn publishing
+ * LinkedIn
  *
- * LinkedIn cannot be read from — `r_member_social` is partner-restricted — so
- * there is no import action here. What a self-serve app *can* do is publish,
- * and every publish below is an explicit, per-item user action with the exact
- * text shown beforehand. Nothing posts automatically.
+ * Publishing uses the official OAuth token (w_member_social). Reading posts
+ * uses the member's imported Cookie-Editor session, because r_member_social is
+ * partner-restricted. Every publish below is an explicit, per-item user action
+ * with the exact text shown beforehand. Nothing posts automatically.
  * ------------------------------------------------------------------ */
+
+export async function importLinkedInCookiesAction(formData: FormData) {
+  const user = await requireUser();
+  const raw = String(formData.get("cookies") || "");
+
+  if (!raw.trim()) {
+    return { error: "Paste the JSON you exported from Cookie-Editor." };
+  }
+  if (raw.length > 256_000) {
+    return { error: "That export is too large. Export the LinkedIn tab only." };
+  }
+
+  const limit = await rateLimit("linkedin:cookies", user.id, 8, 600);
+  if (!limit.ok) {
+    return { error: `Too many connection attempts. Try again in ${limit.retryAfterSeconds} seconds.` };
+  }
+
+  const result = await importLinkedInCookies(user.id, raw);
+  if (!result.ok) return { error: result.error };
+
+  logger.info("linkedin_cookies_imported", {
+    userId: user.id,
+    cookieCount: result.cookieCount,
+  });
+  after(async () => {
+    try {
+      await enqueueSourceSync(result.connectionId, "linkedin-connect");
+    } catch (error) {
+      logger.error("linkedin_connection_sync_failed", { connectionId: result.connectionId, message: error instanceof Error ? error.message : "unknown" });
+    }
+  });
+  refreshWorkspace();
+  return {
+    ok: true,
+    displayName: result.displayName,
+    cookieCount: result.cookieCount,
+  };
+}
 
 export async function disconnectLinkedInAction() {
   const user = await requireUser();
   await disconnectLinkedIn(user.id);
-  revalidatePath("/app/sources");
-  revalidatePath("/app/portfolio");
+  refreshWorkspace();
   return { ok: true };
 }
 
@@ -419,7 +522,7 @@ export async function shareToLinkedInAction(
     await clearLinkedInError(user.id);
     logger.info("linkedin_post_created", { userId: user.id, portfolioItemId: item.id, postUrn: result.postUrn });
 
-    revalidatePath("/app/portfolio");
+    refreshWorkspace();
     return { ok: true, postUrl: result.postUrl };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not publish to LinkedIn.";
@@ -453,11 +556,13 @@ export async function connectSiteAction(formData: FormData) {
     return { error: "Enter the repository as owner/repo or a github.com URL." };
   }
 
-  const branch = String(formData.get("branch") || "main").trim() || "main";
-  if (!/^[\w.\-/]{1,255}$/.test(branch)) return { error: "That branch name is not valid." };
+  // Blank means the repository's default branch, resolved once access is verified.
+  const requestedBranch = String(formData.get("branch") || "").trim();
+  if (requestedBranch && !/^[\w.\-/]{1,255}$/.test(requestedBranch)) return { error: "That branch name is not valid." };
 
   const rawPath = String(formData.get("filePath") || "").trim();
-  const strategyRaw = String(formData.get("strategy") || "file") === "append" ? "append" : "file";
+  const selectedStrategy = String(formData.get("strategy") || "file");
+  const strategyRaw = selectedStrategy === "append" || selectedStrategy === "study" ? selectedStrategy : "file";
   // Only append mode may target a source module; the file-owning strategy
   // overwrites the whole file and must stay JSON-only.
   const filePath = normalizeFilePath(rawPath || "data/portfolio.json", strategyRaw === "append");
@@ -467,11 +572,45 @@ export async function connectSiteAction(formData: FormData) {
 
   const mode = String(formData.get("mode") || "pr") === "commit" ? "commit" : "pr";
   const strategy = strategyRaw;
+
+  let websiteUrl: string | null = null;
+
+  if (formData.get("websiteUrl")) {
+    const typed = String(formData.get("websiteUrl")).trim();
+    const rawUrl = /^[a-z]+:/i.test(typed) ? typed : `https://${typed}`;
+    try {
+      const url = new URL(rawUrl);
+      if (!url.protocol.startsWith('https:')) {
+        throw new Error("Invalid protocol");
+      }
+      if (url.username || url.password) {
+        throw new Error("Invalid credentials");
+      }
+      if (url.port !== "") {
+        throw new Error("Invalid port");
+      }
+      websiteUrl = url.href;
+    } catch {
+      return { error: "Enter a valid HTTPS portfolio URL." };
+    }
+  }
+
   const token = String(formData.get("token") || "").trim();
   // No pasted token means "use the GitHub App installation". That path only
   // exists once the member has installed the app, which the callback verified.
   let resolvedToken = token;
-  if (!token) {
+  // Editing the branch or delivery options must not force the member to find
+  // their token again, but a stored token is only reused for the same repository.
+  const current = token ? null : await prisma.siteTarget.findUnique({ where: { userId: user.id } });
+  const storedToken =
+    current?.encryptedToken &&
+    current.owner.toLowerCase() === parsed.owner.toLowerCase() &&
+    current.repo.toLowerCase() === parsed.repo.toLowerCase()
+      ? current.encryptedToken
+      : null;
+  if (storedToken) {
+    resolvedToken = decryptSecret(storedToken);
+  } else if (!token) {
     const install = await prisma.githubInstallation.findUnique({ where: { userId: user.id } });
     if (!install) return { error: "Install the GitHub App on your site repository, or paste a token." };
     try {
@@ -483,7 +622,9 @@ export async function connectSiteAction(formData: FormData) {
 
   try {
     // Fail here rather than silently on the first background publish.
-    const info = await verifyRepoAccess(resolvedToken, { owner: parsed.owner, repo: parsed.repo, branch });
+    const info = await verifyRepoAccess(resolvedToken, { owner: parsed.owner, repo: parsed.repo, branch: requestedBranch });
+    const { branch } = info;
+    const study = strategy === "study" ? await studyRepository(resolvedToken, { ...parsed, branch }) : Prisma.DbNull;
 
     // Detect the framework so the member does not have to know where their
     // generator expects data files. Only overrides the path when they left the
@@ -503,7 +644,9 @@ export async function connectSiteAction(formData: FormData) {
       filePath: resolvedPath,
       mode,
       strategy,
-      encryptedToken: token ? encryptSecret(token) : null,
+      websiteUrl,
+      study,
+      encryptedToken: token ? encryptSecret(token) : storedToken,
       // Force a real write on the next publish even if a previous target had
       // the identical payload hash.
       lastContentHash: null,
@@ -516,8 +659,16 @@ export async function connectSiteAction(formData: FormData) {
       update: data,
     });
 
+    after(async () => {
+      const connections = await prisma.sourceConnection.findMany({
+        where: { userId: user.id, status: "connected", ...(strategy !== "study" ? { sourceType: "github" } : {}) },
+        select: { id: true },
+      });
+      await Promise.allSettled(connections.map(({ id }) => enqueueSourceSync(id, "portfolio-studied")));
+    });
+
     logger.info("site_target_connected", { userId: user.id, mode, framework: detected.id, private: info.private });
-    revalidatePath("/app/sources");
+    refreshWorkspace();
     return {
       ok: true,
       defaultBranch: info.defaultBranch,
@@ -534,7 +685,7 @@ export async function connectSiteAction(formData: FormData) {
 export async function disconnectSiteAction() {
   const user = await requireUser();
   await prisma.siteTarget.deleteMany({ where: { userId: user.id } });
-  revalidatePath("/app/sources");
+  refreshWorkspace();
   return { ok: true };
 }
 
@@ -547,8 +698,9 @@ export async function publishSiteNowAction() {
 
   try {
     const result = await publishToSite(user.id, "manual");
-    revalidatePath("/app/sources");
+    refreshWorkspace();
     if (result.status === "skipped") return { error: result.reason };
+    if (result.status === "preview") return { ok: true, message: result.message };
     if (result.status === "unchanged") return { ok: true, message: "Already up to date — nothing to commit." };
     if (result.status === "pull_request") {
       return { ok: true, message: `Opened pull request #${result.number}.`, url: result.url };
@@ -564,7 +716,7 @@ export async function publishSiteNowAction() {
 export async function updateAutopilotAction(formData: FormData) {
   const user = await requireUser();
   const mode = String(formData.get("autopilotMode") || "review");
-  if (!isAutopilotMode(mode)) return { error: "Choose a valid autopilot mode." };
+  if (!isAutopilotMode(mode)) return { error: "Choose one of the options." };
 
   const clamp = (value: string, fallback: number) => {
     const n = Number.parseInt(value, 10);
@@ -582,9 +734,8 @@ export async function updateAutopilotAction(formData: FormData) {
   });
 
   logger.info("autopilot_updated", { userId: user.id, mode });
-  revalidatePath("/app/settings");
-  revalidatePath("/app");
-  return { ok: true, modes: AUTOPILOT_MODES.length };
+  refreshWorkspace();
+  return { ok: true };
 }
 
 
@@ -637,6 +788,6 @@ export async function selectContentFileAction(path: string) {
   });
   if (updated.count === 0) return { error: "Connect a repository first." };
 
-  revalidatePath("/app/sources");
+  refreshWorkspace();
   return { ok: true, filePath };
 }

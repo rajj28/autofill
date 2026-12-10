@@ -1,6 +1,5 @@
 import { prisma } from "../db";
-import { groupIntoSections, KIND_LABELS, sectionForEvidence, sourceLabel } from "./sections";
-import type { EvidenceKind } from "../sources/types";
+import { groupIntoSections, kindLabel, sectionForEvidence, sourceLabel } from "./sections";
 
 /**
  * The canonical portable representation of a portfolio.
@@ -98,7 +97,7 @@ function toPayloadItem(item: ItemRow): PayloadItem {
     impact: item.impact,
     skills: stringArray(item.skills),
     kind: item.evidence.kind,
-    kindLabel: KIND_LABELS[item.evidence.kind as EvidenceKind] || item.evidence.kind,
+    kindLabel: kindLabel(item.evidence.kind, item.evidence.payload),
     source: sourceLabel(item.evidence.sourceType, item.evidence.payload),
     url: item.evidence.url,
     occurredAt: item.evidence.occurredAt ? item.evidence.occurredAt.toISOString() : null,

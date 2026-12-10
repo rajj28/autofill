@@ -1,28 +1,23 @@
-import type { Metadata } from "next";
-import { Instrument_Serif, Outfit } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { APP_NAME } from "@/lib/brand";
+import { env } from "@/lib/env";
 import "./globals.css";
 
-const outfit = Outfit({
-  variable: "--font-outfit",
-  subsets: ["latin"],
-});
-
-const instrument = Instrument_Serif({
-  variable: "--font-instrument",
-  subsets: ["latin"],
-  weight: "400",
-});
+const description = "Finds the work you have already published and adds it to your own portfolio site.";
 
 export const metadata: Metadata = {
-  title: "Provenance — Portfolio that updates from evidence",
-  description:
-    "Connect GitHub, package registries, publications, and writing. AI curates what belongs on your professional portfolio.",
+  metadataBase: new URL(env.APP_URL),
+  title: { default: APP_NAME, template: `%s · ${APP_NAME}` },
+  description,
+  openGraph: { title: APP_NAME, description, type: "website" },
 };
+
+export const viewport: Viewport = { themeColor: "#ffffff" };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en" className={`${outfit.variable} ${instrument.variable} h-full antialiased`}>
-      <body className="min-h-full grain">{children}</body>
+    <html lang="en">
+      <body>{children}</body>
     </html>
   );
 }

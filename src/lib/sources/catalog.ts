@@ -1,16 +1,17 @@
+import { sourceLabel } from "../portfolio/sections";
 import type { SourceCatalogEntry } from "./types";
 
 export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "github",
     name: "GitHub",
-    blurb: "Repositories, releases, READMEs, languages, and merged pull requests.",
+    blurb: "Your public repositories, releases and merged pull requests.",
     live: true,
     auth: "oauth",
     fields: [
       {
         key: "accessToken",
-        label: "Personal access token (optional if OAuth is configured)",
+        label: "Personal access token",
         secret: true,
         optional: true,
         placeholder: "ghp_… or github_pat_…",
@@ -22,18 +23,18 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "gitlab",
     name: "GitLab",
-    blurb: "Owned projects from gitlab.com via the official REST API.",
+    blurb: "Projects you own on gitlab.com.",
     live: true,
     auth: "oauth",
     fields: [
-      { key: "accessToken", label: "Personal access token (not needed with Connect)", secret: true, placeholder: "glpat-…" },
+      { key: "accessToken", label: "Personal access token", secret: true, placeholder: "glpat-…" },
     ],
     apiNotes: "Official GitLab API v4. Sign in with GitLab (scope read_api), or paste a personal access token. Hosted gitlab.com only.",
   },
   {
     type: "npm",
     name: "npm",
-    blurb: "Published packages attributed to your npm username.",
+    blurb: "Packages published under your username.",
     live: true,
     auth: "public-id",
     fields: [{ key: "username", label: "npm username", placeholder: "your-handle" }],
@@ -42,12 +43,12 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "pypi",
     name: "PyPI",
-    blurb: "Python packages you name, read from the official project JSON API.",
+    blurb: "Python packages. PyPI can’t list them by user, so name the ones that are yours.",
     live: true,
     auth: "public-id",
     fields: [
-      { key: "projects", label: "Project names (comma separated)", placeholder: "my-package, another-package" },
-      { key: "username", label: "PyPI username (optional, for the profile link)", optional: true, placeholder: "your-handle" },
+      { key: "projects", label: "Package names, separated by commas", placeholder: "my-package, another-package" },
+      { key: "username", label: "PyPI username (optional)", optional: true, placeholder: "your-handle" },
     ],
     apiNotes:
       "Official PyPI JSON API (/pypi/<project>/json). PyPI has no documented endpoint that lists a username’s projects — the profile page is HTML only — so projects are named explicitly rather than scraped. Ownership is not asserted by the API and is never claimed.",
@@ -55,7 +56,7 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "devto",
     name: "Dev.to",
-    blurb: "Published technical articles on Dev.to / Forem.",
+    blurb: "Your published articles.",
     live: true,
     auth: "public-id",
     fields: [{ key: "username", label: "Dev.to username", placeholder: "your-handle" }],
@@ -64,7 +65,7 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "arxiv",
     name: "arXiv",
-    blurb: "Preprints matching your author name.",
+    blurb: "Papers matching your author name. Check for namesakes before adding.",
     live: true,
     auth: "public-id",
     fields: [{ key: "author", label: "Author name as used on arXiv", placeholder: "Ada Lovelace" }],
@@ -73,7 +74,7 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "orcid",
     name: "ORCID",
-    blurb: "Public works registered to your ORCID iD.",
+    blurb: "Public works on your ORCID record.",
     live: true,
     auth: "public-id",
     fields: [{ key: "orcid", label: "ORCID iD", placeholder: "0000-0000-0000-0000" }],
@@ -82,7 +83,7 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "kaggle",
     name: "Kaggle",
-    blurb: "Kernels/notebooks from the official Kaggle API.",
+    blurb: "Notebooks you’ve published.",
     live: true,
     auth: "token",
     fields: [
@@ -105,13 +106,13 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   {
     type: "linkedin",
     name: "LinkedIn",
-    blurb: "Publish portfolio items as LinkedIn posts. Reading your LinkedIn is not permitted by LinkedIn.",
+    blurb: "Share portfolio items as posts, and find your roles, certificates and public posts.",
     live: false,
     publish: true,
     auth: "oauth",
     fields: [],
     apiNotes:
-      "Two-way is impossible here, and the asymmetry is LinkedIn’s, not ours. WRITING works: the self-serve “Share on LinkedIn” product grants w_member_social, so this app can publish an approved item to your feed (POST /rest/posts). READING does not: retrieving a member’s own posts requires r_member_social, which LinkedIn documents as restricted to approved partners, and Sign In with LinkedIn (OpenID Connect) returns only name, picture, locale, and email — no headline, positions, education, or skills. So LinkedIn history is captured through manual import, and LinkedIn is never scraped.",
+      "Publishing uses LinkedIn’s official Share on LinkedIn product (w_member_social). Reading the member’s profile and posts uses the signed-in browser session imported from Cookie-Editor, because LinkedIn’s official API offers neither to self-serve apps. Only the member’s own profile and public posts are kept through LinkedIn’s web session, and the imported cookies are encrypted at rest.",
   },
   {
     type: "devpost",
@@ -152,7 +153,7 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
   },
   {
     type: "manual",
-    name: "Manual evidence",
+    name: "Added by hand",
     blurb: "Certifications, awards, talks, and anything a platform will not expose.",
     live: true,
     auth: "manual",
@@ -160,3 +161,9 @@ export const SOURCE_CATALOG: SourceCatalogEntry[] = [
     apiNotes: "User-supplied facts only. The curator will not invent missing dates, ranks, or issuers.",
   },
 ];
+
+/** Display name for where an item came from. `sourceLabel` stays the stable id used in the public JSON. */
+export function sourceName(sourceType: string, payload?: unknown) {
+  const id = sourceLabel(sourceType, payload);
+  return SOURCE_CATALOG.find(({ type }) => type === id)?.name ?? id;
+}

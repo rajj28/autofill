@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "next dev",
-    "dev:all": "concurrently -n web,worker -c cyan,magenta \"next dev\" \"tsx src/worker.ts\"",
-    "worker": "tsx src/worker.ts",
+    "dev:all": "concurrently -n web,worker -c cyan,magenta \"next dev\" \"tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/worker.ts\"",
+    "worker": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/worker.ts",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
@@ -19,7 +19,9 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm run lint && npm run test",
-    "docker:prod": "docker compose -f docker-compose.prod.yml up -d --build"
+    "docker:prod": "docker compose -f docker-compose.prod.yml up -d --build",
+    "ai:key": "node scripts/set-ai-key.mjs",
+    "eval:agents": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/eval-agents.ts"
   },
   "dependencies": {
     "@auth/prisma-adapter": "^2.11.3",
@@ -52,6 +54,8 @@
     "concurrently": "^10.0.5",
     "eslint": "^9",
     "eslint-config-next": "16.3.3",
+    "langsmith": "^0.13.1",
+    "openevals": "^0.2.3",
     "prisma": "6.19.2",
     "tailwindcss": "^4",
     "tsx": "^4.23.12",

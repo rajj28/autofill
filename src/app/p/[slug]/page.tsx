@@ -1,10 +1,9 @@
 import { prisma } from "@/lib/db";
 import { notFound } from "next/navigation";
-import Link from "next/link";
 import type { Metadata } from "next";
 import { env } from "@/lib/env";
-import { groupIntoSections, KIND_LABELS, sourceLabel } from "@/lib/portfolio/sections";
-import type { EvidenceKind } from "@/lib/sources/types";
+import { groupIntoSections } from "@/lib/portfolio/sections";
+import { sourceName } from "@/lib/sources/catalog";
 
 export const revalidate = 60;
 
@@ -28,15 +27,15 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   const description =
     data.user.headline ||
     data.user.bio?.slice(0, 160) ||
-    `Verified professional evidence from ${data.items.length} approved item${data.items.length === 1 ? "" : "s"}.`;
+    `Projects and writing by ${name}.`;
   const url = `${env.APP_URL}/p/${slug}`;
 
   return {
-    title: `${name} — Portfolio`,
+    title: { absolute: name },
     description,
     alternates: { canonical: url },
-    openGraph: { title: `${name} — Portfolio`, description, url, type: "profile" },
-    twitter: { card: "summary", title: `${name} — Portfolio`, description },
+    openGraph: { title: name, description, url, type: "profile" },
+    twitter: { card: "summary", title: name, description },
   };
 }
 
@@ -59,97 +58,57 @@ export default async function PublicPortfolioPage({ params }: { params: Promise<
   const sections = groupIntoSections(items);
 
   return (
-    <div className="min-h-screen">
-      <header className="mx-auto flex max-w-3xl items-center justify-between px-5 py-6">
-        <Link href="/" className="serif text-xl">
-          Provenance
-        </Link>
-        <span className="text-xs uppercase tracking-[0.18em] text-ink-soft">Living professional profile</span>
-      </header>
-      <article className="mx-auto max-w-3xl px-5 pb-20">
-        <p className="text-xs uppercase tracking-[0.2em] text-copper-deep">{user.location || "Portfolio"}</p>
-        <h1 className="serif mt-3 text-5xl">{user.name || "Professional"}</h1>
-        {user.headline ? <p className="mt-4 text-xl text-ink-soft">{user.headline}</p> : null}
-        {user.bio ? <p className="mt-4 leading-7 text-ink-soft">{user.bio}</p> : null}
-        {user.targetRole ? (
-          <p className="mt-3 text-sm text-ink-soft">Currently highlighting evidence for {user.targetRole}.</p>
-        ) : null}
+    <main className="mx-auto max-w-2xl px-5 pt-14 pb-20 break-words sm:pt-20">
+      <h1 className="text-[30px]">{user.name || "Portfolio"}</h1>
+      {user.headline ? <p className="mt-1 text-[17px]">{user.headline}</p> : null}
+      {user.location ? <p className="text-soft">{user.location}</p> : null}
+      {user.bio ? <p className="mt-5 whitespace-pre-line">{user.bio}</p> : null}
+      {skills.length ? <p className="mt-5 text-sm text-soft">{skills.join(", ")}</p> : null}
 
-        {skills.length ? (
-          <div className="mt-8 flex flex-wrap gap-2">
-            {skills.map((skill) => (
-              <span key={skill} className="rounded-full border border-ink/10 px-3 py-1 text-xs">
-                {skill}
-              </span>
-            ))}
-          </div>
-        ) : null}
-
-        {sections.length > 1 ? (
-          <nav className="mt-10 flex flex-wrap gap-x-4 gap-y-2 border-y border-ink/10 py-3 text-xs uppercase tracking-wide text-ink-soft">
-            {sections.map(({ section }) => (
-              <a key={section.id} href={`#${section.id}`} className="hover:text-ink">
-                {section.title}
-              </a>
-            ))}
-          </nav>
-        ) : null}
-
-        {items.length === 0 ? (
-          <p className="mt-12 text-ink-soft">No approved items yet.</p>
-        ) : (
-          sections.map(({ section, items: sectionItems }) => (
-            <section key={section.id} id={section.id} className="mt-14 scroll-mt-6">
-              <div className="flex items-baseline justify-between gap-4 border-b border-ink/15 pb-2">
-                <h2 className="serif text-sm uppercase tracking-[0.2em] text-copper-deep">{section.title}</h2>
-                <span className="text-xs text-ink-soft">{sectionItems.length}</span>
-              </div>
-
-              <div className="space-y-8">
-                {sectionItems.map((item) => {
-                  const links = (Array.isArray(item.links) ? item.links : []) as { label?: string; url?: string }[];
-                  const kindLabel = KIND_LABELS[item.evidence.kind as EvidenceKind] || item.evidence.kind;
-                  return (
-                    <div key={item.id} className="pt-8">
-                      <p className="text-xs uppercase tracking-wide text-ink-soft">
-                        {kindLabel} · {sourceLabel(item.evidence.sourceType, item.evidence.payload)}
-                        {item.evidence.occurredAt ? ` · ${item.evidence.occurredAt.getFullYear()}` : ""}
-                      </p>
-                      <h3 className="serif mt-2 text-3xl">{item.title}</h3>
-                      {item.role ? <p className="mt-1 text-sm text-ink-soft">{item.role}</p> : null}
-                      <p className="mt-3 leading-7">{item.summary}</p>
-                      {item.description && item.description !== item.summary ? (
-                        <p className="mt-3 text-sm leading-6 text-ink-soft">{item.description}</p>
-                      ) : null}
-                      {item.impact ? <p className="mt-3 text-sm text-ink-soft">{item.impact}</p> : null}
-                      <div className="mt-3 flex flex-wrap gap-3 text-xs">
-                        {item.evidence.url ? (
-                          <a href={item.evidence.url} className="text-copper-deep" target="_blank" rel="noreferrer">
-                            Source evidence
+      {items.length === 0 ? (
+        <p className="mt-12 text-soft">Nothing here yet.</p>
+      ) : (
+        sections.map(({ section, items: sectionItems }) => (
+          <section key={section.id} id={section.id} className="mt-12 scroll-mt-6">
+            <h2 className="mb-2.5 px-1">{section.title}</h2>
+            <ul className="panel">
+              {sectionItems.map((item) => {
+                const links = (Array.isArray(item.links) ? item.links : []) as { label?: string; url?: string }[];
+                const extra = links.filter(({ url }) => url && url !== item.evidence.url);
+                const from = item.evidence.sourceType === "manual" ? null : sourceName(item.evidence.sourceType);
+                const meta = [item.role, from, item.evidence.occurredAt?.getUTCFullYear()].filter(Boolean);
+                return (
+                  <li key={item.id} className="py-5">
+                    <h3>
+                      {item.evidence.url ? (
+                        <a href={item.evidence.url} className="link" target="_blank" rel="noreferrer">
+                          {item.title}
+                        </a>
+                      ) : (
+                        item.title
+                      )}
+                    </h3>
+                    {meta.length ? <p className="text-[13px] text-soft">{meta.join(" · ")}</p> : null}
+                    {item.description || item.summary ? (
+                      <p className="mt-1.5">{item.description || item.summary}</p>
+                    ) : null}
+                    {item.impact ? <p className="mt-1.5">{item.impact}</p> : null}
+                    {extra.length ? (
+                      <p className="mt-1.5 flex flex-wrap gap-4 text-sm">
+                        {extra.map(({ url, label }) => (
+                          <a key={url} href={url} className="link" target="_blank" rel="noreferrer">
+                            {label || "Link"}
                           </a>
-                        ) : null}
-                        {links.map((link) =>
-                          link.url ? (
-                            <a
-                              key={link.url}
-                              href={link.url}
-                              className="text-copper-deep"
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              {link.label || "Link"}
-                            </a>
-                          ) : null
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          ))
-        )}
-      </article>
-    </div>
+                        ))}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ))
+      )}
+    </main>
   );
 }

@@ -1,7 +1,7 @@
 import type { DiscoveredItem } from "../sources/types";
 import { curateHeuristic, type CurationResult } from "./heuristic";
 import { runCurationGraph, toCurationResult, type StructuredModel } from "./graph";
-import { getChatModel, modelName, resolveProvider } from "../ai/model";
+import { curatesWithModel, getChatModel, modelName, resolveProvider } from "../ai/model";
 import { env } from "../env";
 import { logger } from "../logger";
 
@@ -14,7 +14,7 @@ async function structuredModel(): Promise<StructuredModel | null> {
       // withStructuredOutput uses the provider's native tool/JSON-schema mode and
       // validates against the zod schema, so malformed output throws here instead
       // of leaking half-parsed JSON downstream.
-      const runnable = chat.withStructuredOutput(schema as never);
+      const runnable = chat.withStructuredOutput(schema as never, resolveProvider() === "qwen" ? { method: "jsonSchema" } : {});
       return (await runnable.invoke(messages)) as never;
     },
   };
@@ -26,7 +26,7 @@ async function structuredModel(): Promise<StructuredModel | null> {
  */
 export async function curateItem(item: DiscoveredItem, targetRole?: string): Promise<CurationResult> {
   const fallback = curateHeuristic(item, targetRole);
-  if (!resolveProvider()) return fallback;
+  if (!curatesWithModel()) return fallback;
 
   try {
     const model = await structuredModel();

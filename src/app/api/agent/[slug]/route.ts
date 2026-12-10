@@ -3,17 +3,16 @@ import { z } from "zod";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import { rateLimit } from "@/lib/ratelimit";
-import { getChatModel, resolveProvider } from "@/lib/ai/model";
+import { getChatModel } from "@/lib/ai/model";
 import { loadPayloadBySlug } from "@/lib/portfolio/payload";
 import { askPortfolio, MAX_MESSAGE_CHARS, MAX_TURNS } from "@/lib/agent/portfolio-agent";
+import { answerFromPortfolio } from "@/lib/agent/search-answer";
 
 /**
  * Public "ask this portfolio" endpoint.
  *
- * Unlike the read-only feed, every request here costs LLM money, so it is NOT
- * CORS-open: only origins in AGENT_ALLOWED_ORIGINS get CORS headers. (CORS is a
- * browser rule, not authentication. The per-IP rate limit and the hard model-call
- * caps inside the agent are what actually bound spend.)
+ * Requests may call a paid LLM. The origin allowlist controls browser access,
+ * and the per-IP rate limit and agent call caps bound spend.
  */
 
 export const maxDuration = 60;
@@ -69,7 +68,7 @@ export async function OPTIONS(request: Request) {
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ slug: string }> }) {
-  if (env.AGENT_ENABLED !== "true" || !resolveProvider()) {
+  if (env.AGENT_ENABLED !== "true") {
     return json(request, { error: "The portfolio assistant is not available." }, 503);
   }
 
@@ -99,7 +98,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
     return json(request, { error: "Invalid JSON." }, 400);
   }
   if (!parsed.success) return json(request, { error: "Invalid request." }, 400);
-  if (parsed.data.messages[parsed.data.messages.length - 1].role !== "user") {
+  const { messages } = parsed.data;
+  const question = messages[messages.length - 1];
+  if (question.role !== "user") {
     return json(request, { error: "Last message must be from the user." }, 400);
   }
 
@@ -111,14 +112,16 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
   const started = Date.now();
   try {
     const model = await getChatModel({ temperature: 0.1 });
-    if (!model) return json(request, { error: "The portfolio assistant is not available." }, 503);
-    const result = await askPortfolio(model, payload, parsed.data.messages, {
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    logger.info("agent_answered", { slug, ms: Date.now() - started, citations: result.citations.length });
-    return json(request, result, 200);
+    if (model) {
+      const result = await askPortfolio(model, payload, messages, {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      logger.info("agent_answered", { slug, ms: Date.now() - started, citations: result.citations.length });
+      return json(request, result, 200);
+    }
   } catch (error) {
     logger.error("agent_failed", { slug, ms: Date.now() - started, message: error instanceof Error ? error.message : "unknown" });
-    return json(request, { error: "The assistant could not answer right now." }, 502);
   }
+
+  return json(request, answerFromPortfolio(payload, question.content), 200);
 }

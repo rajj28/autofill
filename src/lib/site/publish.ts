@@ -2,7 +2,7 @@ import { prisma } from "../db";
 import { resolveRepoToken } from "./github-app";
 import { sha256 } from "../crypto";
 import { logger } from "../logger";
-import { env } from "../env";
+import { env, siteDeliveryLive } from "../env";
 import { loadPayloadByUserId, stableContent } from "../portfolio/payload";
 import { writePortfolioFile, readRepoFile, RepoWriteError, type RepoTarget } from "./github-repo";
 import { locateJsonArray, appendToJson, AppendError } from "./append";
@@ -10,9 +10,11 @@ import { locateTsArray, appendToTsArray, isSourceModule } from "./ts-append";
 import { inferSchema, isUsableSchema, mapItemToRow } from "./schema-infer";
 import { selectNewItems } from "./content-source";
 import { deliveryEnabled, settingsOf } from "../portfolio/autopilot";
+import { commitStudiedChanges, planRepositoryChanges, refreshPortfolioStudy } from "./study-repository";
 
 export type PublishOutcome =
   | { status: "skipped"; reason: string }
+  | { status: "preview"; message: string }
   | { status: "appended"; url: string; sha: string; added: number }
   | { status: "unchanged" }
   | { status: "committed"; url: string; sha: string }
@@ -26,6 +28,7 @@ export type PublishOutcome =
  * detected by hash and produces no commit.
  */
 export async function publishToSite(userId: string, reason: string): Promise<PublishOutcome> {
+  const automatic = reason.startsWith("autopilot:");
   const target = await prisma.siteTarget.findUnique({ where: { userId } });
   if (!target) return { status: "skipped", reason: "No website connected." };
 
@@ -37,6 +40,9 @@ export async function publishToSite(userId: string, reason: string): Promise<Pub
   });
   if (owner && !deliveryEnabled(settingsOf(owner).mode)) {
     return { status: "skipped", reason: "Autopilot is set to draft only, so your website was not changed." };
+  }
+  if (automatic && owner?.autopilotMode !== "auto") {
+    return { status: "skipped", reason: "Automatic delivery is paused." };
   }
 
   const payload = await loadPayloadByUserId(userId, env.APP_URL);
@@ -53,6 +59,52 @@ export async function publishToSite(userId: string, reason: string): Promise<Pub
   if (target.strategy === "append") {
     return appendToExistingContent(userId, target, repoTarget, payload, reason);
   }
+  if (target.strategy === "study") {
+    try {
+      const study = await refreshPortfolioStudy(userId, target);
+      const token = await resolveRepoToken(userId, target);
+      const { changes, addedItems, additions, skipped } = await planRepositoryChanges(token, target, study, payload);
+      if (changes.size === 0) {
+        if (skipped.length === 0) return { status: "unchanged" };
+        await recordFailure(userId, target.mode, 0, skipped.join("; ").slice(0, 500));
+        return { status: "skipped", reason: skipped[0] };
+      }
+      if (!siteDeliveryLive) return recordPreview(userId, target, addedItems, [...changes.keys()], additions, skipped);
+      // If settings changed during analysis, let the next sync plan against the new target.
+      const active = await prisma.siteTarget.findFirst({
+        where: {
+          id: target.id, owner: target.owner, repo: target.repo, branch: target.branch, strategy: "study",
+          mode: target.mode, updatedAt: { gte: target.updatedAt },
+          user: { autopilotMode: automatic ? "auto" : { not: "draft" } },
+        },
+      });
+      if (!active) return { status: "skipped", reason: "Portfolio delivery settings changed during the scan." };
+      const result = await commitStudiedChanges(token, target, study.revision, changes, `chore(portfolio): add ${addedItems.length} item(s)`);
+      await prisma.$transaction([
+        prisma.siteTarget.updateMany({ where: { id: target.id, owner: target.owner, repo: target.repo, branch: target.branch }, data: {
+          lastCommitSha: result.sha,
+          lastCommitUrl: result.url,
+          lastPublishedAt: new Date(),
+          lastError: skipped.length ? skipped.join("; ").slice(0, 500) : null,
+        } }),
+        prisma.sitePublish.upsert({
+          where: { id: sha256(`${userId}:${target.owner}:${target.repo}:${result.sha}`) },
+          create: {
+            id: sha256(`${userId}:${target.owner}:${target.repo}:${result.sha}`),
+            userId, status: result.status, mode: target.mode, itemCount: addedItems.length,
+            commitSha: result.sha, url: result.url,
+            changes: { repo: `${target.owner}/${target.repo}`, items: additions },
+            message: `Added ${addedItems.join(", ")}${skipped.length ? `. Couldn’t place ${skipped.join("; ")}.` : ""}`.slice(0, 500),
+          },
+          update: {},
+        }),
+      ]);
+      return result;
+    } catch (error) {
+      await recordFailure(userId, target.mode, 0, error instanceof Error ? error.message : "Website delivery failed.");
+      throw error;
+    }
+  }
 
   const content = stableContent(payload);
   const hash = sha256(content);
@@ -63,6 +115,8 @@ export async function publishToSite(userId: string, reason: string): Promise<Pub
     logger.info("site_publish_unchanged", { userId, reason });
     return { status: "unchanged" };
   }
+
+  if (!siteDeliveryLive) return recordPreview(userId, target, payload.items.map(({ title }) => title), [target.filePath]);
 
   const message = `chore(portfolio): sync ${payload.counts.items} item${payload.counts.items === 1 ? "" : "s"}`;
 
@@ -180,6 +234,8 @@ async function appendToExistingContent(
       ? appendToTsArray(source, target.filePath, rows)
       : appendToJson(source, rows);
 
+    if (!siteDeliveryLive) return recordPreview(userId, repoTarget, fresh.map(({ title }) => title), [target.filePath]);
+
     const message = `chore(portfolio): add ${rows.length} item${rows.length === 1 ? "" : "s"}`;
     const result = await writePortfolioFile(token, repoTarget, updated, message);
     if (result.status === "unchanged") return { status: "unchanged" };
@@ -218,6 +274,34 @@ async function appendToExistingContent(
     }
     throw error;
   }
+}
+
+type Additions = Awaited<ReturnType<typeof planRepositoryChanges>>["additions"];
+
+/** Test mode: keep what would have been sent, so it can be shown instead. */
+async function recordPreview(
+  userId: string,
+  target: { owner: string; repo: string; mode: string },
+  titles: string[],
+  paths: string[],
+  additions: Additions = [],
+  skipped: string[] = []
+): Promise<PublishOutcome> {
+  const shown = titles.slice(0, 3).join(", ") + (titles.length > 3 ? ` and ${titles.length - 3} more` : "");
+  const message = `Test mode: this would add ${shown} to ${paths.join(", ")} in ${target.owner}/${target.repo}. Nothing was sent.${
+    skipped.length ? ` Couldn’t place ${skipped.join("; ")}.`.slice(0, 500) : ""
+  }${additions.length === 1 && additions[0].text ? `\n\n${additions[0].text.replace(/^[\s,]+|[\s,]+$/g, "").slice(0, 900)}` : ""}`;
+  const changes = { repo: `${target.owner}/${target.repo}`, items: additions };
+  const id = sha256(`preview:${userId}:${message}`);
+  await prisma.$transaction([
+    prisma.siteTarget.update({ where: { userId }, data: { lastError: null } }),
+    prisma.sitePublish.upsert({
+      where: { id },
+      create: { id, userId, status: "preview", mode: target.mode, itemCount: titles.length, message, changes },
+      update: { createdAt: new Date(), changes },
+    }),
+  ]);
+  return { status: "preview", message };
 }
 
 async function recordFailure(userId: string, mode: string, itemCount: number, message: string) {

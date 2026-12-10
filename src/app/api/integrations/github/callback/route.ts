@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getAdapter } from "@/lib/sources/registry";
 import { sealCredentials } from "@/lib/sync/engine";
@@ -6,14 +6,16 @@ import { enqueueSourceSync } from "@/lib/queue";
 import { logger } from "@/lib/logger";
 import { env } from "@/lib/env";
 import { readOAuthState } from "@/lib/oauth-state";
+import { workspaceHref } from "@/lib/workspace";
 
 export async function GET(request: NextRequest) {
   const url = request.nextUrl;
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const appUrl = env.APP_URL;
+  const failed = workspaceHref("sources", { setup: "github", error: "github_oauth" });
   if (!code || !state) {
-    return NextResponse.redirect(`${appUrl}/app/sources?error=github_oauth`);
+    return NextResponse.redirect(new URL(failed, appUrl));
   }
 
   try {
@@ -57,12 +59,22 @@ export async function GET(request: NextRequest) {
         encryptedCredentials: sealCredentials(credentials),
         status: "connected",
         lastError: null,
+        lastSyncedAt: null,
       },
     });
-    await enqueueSourceSync(connection.id, "github-oauth");
-    return NextResponse.redirect(`${appUrl}/app/sources?connected=github`);
+    const site = await prisma.siteTarget.findUnique({ where: { userId }, select: { id: true } });
+    if (site) {
+      after(async () => {
+        try {
+          await enqueueSourceSync(connection.id, "github-oauth");
+        } catch (error) {
+          logger.error("github_connection_sync_failed", { connectionId: connection.id, message: error instanceof Error ? error.message : "unknown" });
+        }
+      });
+    }
+    return NextResponse.redirect(new URL(workspaceHref("overview"), appUrl));
   } catch (error) {
     logger.error("github_oauth_failed", { error: error instanceof Error ? error.message : "unknown" });
-    return NextResponse.redirect(`${appUrl}/app/sources?error=github_oauth`);
+    return NextResponse.redirect(new URL(failed, appUrl));
   }
 }

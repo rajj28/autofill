@@ -2,7 +2,7 @@ import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "octokit";
 import { prisma } from "../db";
 import { decryptSecret } from "../crypto";
-import { env } from "../env";
+import { env, siteDeliveryLive } from "../env";
 
 /**
  * GitHub App access for writing to a member's site repo.
@@ -22,7 +22,7 @@ export function normalizePrivateKey(raw: string): string {
   throw new Error("GITHUB_APP_PRIVATE_KEY is neither a PEM nor a base64-encoded PEM.");
 }
 
-/** Mint a fresh installation access token. */
+/** Mint a fresh installation access token. In test mode GitHub itself makes it read-only. */
 export async function installationToken(installationId: number): Promise<string> {
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) throw new Error("GitHub App is not configured.");
   const auth = createAppAuth({
@@ -30,7 +30,13 @@ export async function installationToken(installationId: number): Promise<string>
     privateKey: normalizePrivateKey(env.GITHUB_APP_PRIVATE_KEY),
     installationId,
   });
-  const { token } = await auth({ type: "installation" });
+  const { token, permissions } = await auth({
+    type: "installation",
+    ...(siteDeliveryLive ? {} : { permissions: { contents: "read", metadata: "read" } }),
+  });
+  if (siteDeliveryLive && permissions?.contents !== "write") {
+    throw new Error("The GitHub App isn’t allowed to change files. Approve its permissions on GitHub, then try again.");
+  }
   return token;
 }
 

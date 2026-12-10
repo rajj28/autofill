@@ -7,13 +7,15 @@ import { getAdapter } from "@/lib/sources/registry";
 import { requestGitlabToken } from "@/lib/sources/gitlab";
 import { sealCredentials } from "@/lib/sync/engine";
 import { enqueueSourceSync } from "@/lib/queue";
+import { workspaceHref } from "@/lib/workspace";
 
 export async function GET(request: NextRequest) {
   const q = request.nextUrl.searchParams;
-  const back = (query: string) => NextResponse.redirect(`${env.APP_URL}/app/sources?${query}`);
+  const back = (params: Record<string, string>) =>
+    NextResponse.redirect(new URL(workspaceHref("sources", { ...params, setup: "gitlab" }), env.APP_URL));
   const code = q.get("code");
   const state = q.get("state");
-  if (!gitlabOAuthConfigured || !code || !state) return back("error=gitlab_oauth");
+  if (!gitlabOAuthConfigured || !code || !state) return back({ error: "gitlab_oauth" });
 
   try {
     const userId = readOAuthState(state, "gitlab");
@@ -46,9 +48,9 @@ export async function GET(request: NextRequest) {
       },
     });
     await enqueueSourceSync(connection.id, "gitlab-oauth");
-    return back("connected=gitlab");
+    return back({ connected: "gitlab" });
   } catch (error) {
     logger.error("gitlab_oauth_failed", { error: error instanceof Error ? error.message : "unknown" });
-    return back("error=gitlab_oauth");
+    return back({ error: "gitlab_oauth" });
   }
 }

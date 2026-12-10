@@ -96,6 +96,13 @@ const RULES: {
     matches: (s) => s.dependencies.has("@11ty/eleventy") || s.files.has(".eleventy.js") || s.files.has("eleventy.config.js"),
   },
   {
+    id: "gatsby",
+    name: "Gatsby",
+    suggestedPath: "src/data/portfolio.json",
+    usageHint: "import portfolio from '../data/portfolio.json' in a page or component.",
+    matches: (s) => s.dependencies.has("gatsby") || s.files.has("gatsby-config.js") || s.files.has("gatsby-config.ts"),
+  },
+  {
     id: "vite",
     name: "Vite / React",
     suggestedPath: "src/data/portfolio.json",

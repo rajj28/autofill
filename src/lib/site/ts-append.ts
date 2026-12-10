@@ -161,10 +161,7 @@ type Candidate = { name: string; node: ts.ArrayLiteralExpression };
  * path: guessing which array a site renders could append projects into a list
  * of blog posts.
  */
-export function locateTsArray(source: string, fileName: string): LocatedTsArray {
-  const errors = syntaxErrors(source, fileName);
-  if (errors.length) throw new AppendError(`File does not parse: ${errors[0]}`);
-
+function literalArrays(source: string, fileName: string) {
   const sourceFile = parse(source, fileName);
   const candidates: Candidate[] = [];
 
@@ -176,30 +173,144 @@ export function locateTsArray(source: string, fileName: string): LocatedTsArray 
     return current;
   };
 
+  // Many sites keep every list in one object, such as `DATA.projects`.
+  const nested = (name: string, node: ts.ObjectLiteralExpression, depth: number) => {
+    for (const prop of node.properties) {
+      if (!ts.isPropertyAssignment(prop) || !(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) continue;
+      const init = unwrap(prop.initializer);
+      const path = `${name}.${prop.name.text}`;
+      if (ts.isArrayLiteralExpression(init)) candidates.push({ name: path, node: init });
+      else if (ts.isObjectLiteralExpression(init) && depth < 2) nested(path, init, depth + 1);
+    }
+  };
+  const add = (name: string, expression: ts.Expression) => {
+    const init = unwrap(expression);
+    if (ts.isArrayLiteralExpression(init)) candidates.push({ name, node: init });
+    else if (ts.isObjectLiteralExpression(init)) nested(name, init, 1);
+  };
+
   for (const statement of sourceFile.statements) {
     if (ts.isVariableStatement(statement)) {
       for (const decl of statement.declarationList.declarations) {
-        if (!decl.initializer || !ts.isIdentifier(decl.name)) continue;
-        const init = unwrap(decl.initializer);
-        if (ts.isArrayLiteralExpression(init)) candidates.push({ name: decl.name.text, node: init });
+        if (decl.initializer && ts.isIdentifier(decl.name)) add(decl.name.text, decl.initializer);
       }
     } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
-      const init = unwrap(statement.expression);
-      if (ts.isArrayLiteralExpression(init)) candidates.push({ name: "default", node: init });
+      add("default", statement.expression);
     }
   }
 
+  return candidates;
+}
+
+export function readArrayInventory(source: string, fileName: string) {
+  return literalArrays(source, fileName).map(({ name, node }) => ({
+    name,
+    rows: node.elements.flatMap((element): unknown[] => {
+      if (ts.isObjectLiteralExpression(element)) {
+        try {
+          return [readElement(element, source).value];
+        } catch (error) {
+          if (!(error instanceof AppendError)) throw error;
+          return [];
+        }
+      }
+      const literal = literalValue(element);
+      return literal.ok && typeof literal.value === "string" ? [literal.value] : [];
+    }),
+  }));
+}
+
+function contentArrays(source: string, fileName: string) {
   // Only arrays that look like content: object literals, or spreads. Spreads
   // are kept as candidates purely so the explicit check below can report the
   // real reason — filtering them out here would surface a misleading
   // "no array found" instead of "this array uses a spread".
-  const contentArrays = candidates.filter(
+  return literalArrays(source, fileName).filter(
     (c) =>
       c.node.elements.length === 0 ||
       c.node.elements.every((el) => ts.isObjectLiteralExpression(el) || ts.isSpreadElement(el))
   );
-  const nonEmpty = contentArrays.filter((c) => c.node.elements.length > 0);
-  const chosenSet = nonEmpty.length > 0 ? nonEmpty : contentArrays;
+}
+
+export function listTsArrayNames(source: string, fileName: string): string[] {
+  return contentArrays(source, fileName).map(({ name }) => name);
+}
+
+/** Source text written into a row as it stands, such as a copy of a link that already exists, icon included. */
+export class RawCode {
+  constructor(readonly text: string) {}
+}
+
+export type LinkTemplate = {
+  text: string;
+  url: string;
+  urlRange: [number, number];
+  labels: { key: string; range: [number, number] }[];
+  /** Holds something other than plain text, such as an icon. */
+  opaque: boolean;
+};
+
+/** The links already in one field of a list, like `links: [{ type: "Source", href, icon: <Icon /> }]`. */
+export function linkTemplates(source: string, fileName: string, arrayName: string, key: string): LinkTemplate[] {
+  const array = literalArrays(source, fileName).find(({ name }) => name === arrayName);
+  const templates: LinkTemplate[] = [];
+  for (const element of array?.node.elements ?? []) {
+    if (!ts.isObjectLiteralExpression(element)) continue;
+    const prop = element.properties.find((entry): entry is ts.PropertyAssignment =>
+      ts.isPropertyAssignment(entry) && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)) && entry.name.text === key);
+    let list: ts.Expression | undefined = prop?.initializer;
+    while (list && (ts.isAsExpression(list) || ts.isParenthesizedExpression(list))) list = list.expression;
+    if (!list || !ts.isArrayLiteralExpression(list)) continue;
+    for (const link of list.elements) {
+      if (!ts.isObjectLiteralExpression(link)) continue;
+      const start = link.getStart();
+      let url: LinkTemplate["url"] | null = null;
+      let urlRange: [number, number] = [0, 0];
+      const labels: LinkTemplate["labels"] = [];
+      let opaque = false;
+      for (const field of link.properties) {
+        if (!ts.isPropertyAssignment(field) || !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name))) { opaque = true; continue; }
+        const value = field.initializer;
+        if (!ts.isStringLiteral(value) && !ts.isNoSubstitutionTemplateLiteral(value)) { opaque = true; continue; }
+        const range: [number, number] = [value.getStart() - start, value.end - start];
+        if (url === null && /^https?:\/\//i.test(value.text)) {
+          url = value.text;
+          urlRange = range;
+        } else labels.push({ key: field.name.text, range });
+      }
+      if (url === null) continue;
+      // Lines after the first lose the indent they had where they were, unless that would change a template string.
+      const column = start - source.lastIndexOf("\n", start - 1) - 1;
+      const own = source.slice(start, link.end);
+      const text = own.includes("`") ? own : own.replace(new RegExp(`\\n[ \\t]{0,${column}}`, "g"), "\n");
+      templates.push({ text, url, urlRange: [urlRange[0] - shift(own, urlRange[0], column), urlRange[1] - shift(own, urlRange[0], column)],
+        labels: labels.map(({ key, range }) => ({ key, range: [range[0] - shift(own, range[0], column), range[1] - shift(own, range[0], column)] as [number, number] })),
+        opaque });
+    }
+  }
+  return templates;
+}
+
+/** How many indent characters before `offset` the re-indented copy dropped. */
+function shift(text: string, offset: number, column: number) {
+  if (text.includes("`")) return 0;
+  return [...text.slice(0, offset).matchAll(new RegExp(`\\n([ \\t]{0,${column}})`, "g"))].reduce((sum, match) => sum + match[1].length, 0);
+}
+
+/** A string literal in the same quotes as the one it replaces. */
+export function literalLike(original: string, text: string) {
+  return renderString(text, original.startsWith("'") ? "'" : '"');
+}
+
+export function locateTsArray(source: string, fileName: string, arrayName?: string): LocatedTsArray {
+  const errors = syntaxErrors(source, fileName);
+  if (errors.length) throw new AppendError(`File does not parse: ${errors[0]}`);
+  const arrays = contentArrays(source, fileName);
+  const topLevel = arrays.filter(({ name }) => !name.includes("."));
+  const nonEmpty = topLevel.filter((c) => c.node.elements.length > 0);
+  const chosenSet = arrayName
+    ? arrays.filter(({ name }) => name === arrayName)
+    : nonEmpty.length > 0 ? nonEmpty : topLevel;
 
   if (chosenSet.length === 0) throw new AppendError("No exported array of entries found in this file.");
   if (chosenSet.length > 1) {
@@ -235,7 +346,8 @@ export function locateTsArray(source: string, fileName: string): LocatedTsArray 
 /** Serialise one row as source text in the file's own style. */
 export function renderRow(row: Record<string, unknown>, style: TsArrayStyle, baseIndent: string): string {
   const inner = `${baseIndent}  `;
-  const lines = Object.entries(row).map(([key, value]) => `${inner}${renderKey(key)}: ${renderValue(value, style)},`);
+  // Only copied code can hold a line break (strings escape theirs); indent it to sit in the new entry.
+  const lines = Object.entries(row).map(([key, value]) => `${inner}${renderKey(key)}: ${renderValue(value, style).replace(/\n/g, `\n${inner}`)},`);
   return `{\n${lines.join("\n")}\n${baseIndent}}`;
 }
 
@@ -245,6 +357,7 @@ function renderKey(key: string) {
 }
 
 function renderValue(value: unknown, style: TsArrayStyle): string {
+  if (value instanceof RawCode) return value.text;
   if (value === null) return "null";
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (Array.isArray(value)) return `[${value.map((v) => renderValue(v, style)).join(", ")}]`;
@@ -270,9 +383,9 @@ function renderString(text: string, quote: '"' | "'"): string {
  * Insert rows and prove the result is sound. Throws rather than returning
  * anything questionable.
  */
-export function appendToTsArray(source: string, fileName: string, rows: Record<string, unknown>[]): string {
+export function appendToTsArray(source: string, fileName: string, rows: Record<string, unknown>[], arrayName?: string): string {
   if (rows.length === 0) return source;
-  const located = locateTsArray(source, fileName);
+  const located = locateTsArray(source, fileName, arrayName);
   const { indent } = located.style;
 
   const rendered = rows.map((row) => renderRow(row, located.style, indent));
@@ -284,7 +397,7 @@ export function appendToTsArray(source: string, fileName: string, rows: Record<s
   // The single mutation: everything before and after the offset is untouched.
   const updated = source.slice(0, located.insertPos) + insertion + source.slice(located.insertPos);
 
-  verifyTsAppend(source, updated, fileName, rows.length);
+  verifyTsAppend(source, updated, fileName, rows.length, arrayName);
   return updated;
 }
 
@@ -292,12 +405,12 @@ export function appendToTsArray(source: string, fileName: string, rows: Record<s
  * Post-parse validation. This is the gate that makes writing into someone
  * else's source acceptable.
  */
-export function verifyTsAppend(before: string, after: string, fileName: string, expectedAdded: number): void {
+export function verifyTsAppend(before: string, after: string, fileName: string, expectedAdded: number, arrayName?: string): void {
   const errors = syntaxErrors(after, fileName);
   if (errors.length) throw new AppendError(`Result would not parse: ${errors[0]}. Refusing to write.`);
 
-  const a = locateTsArray(before, fileName);
-  const b = locateTsArray(after, fileName);
+  const a = locateTsArray(before, fileName, arrayName);
+  const b = locateTsArray(after, fileName, arrayName);
 
   if (a.exportName !== b.exportName) throw new AppendError("Append targeted a different array. Refusing to write.");
   if (b.elements.length !== a.elements.length + expectedAdded) {

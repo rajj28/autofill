@@ -1,10 +1,11 @@
 import { Worker } from "bullmq";
-import { createRedis, closeQueue, SITE_QUEUE } from "./lib/queue";
+import { createRedis, closeQueue, enqueueWorkspaceSync, SITE_QUEUE } from "./lib/queue";
 import { runConnectionSync } from "./lib/sync/engine";
 import { publishToSite } from "./lib/site/publish";
 import { logger } from "./lib/logger";
 import { prisma } from "./lib/db";
 import { env } from "./lib/env";
+import { dueWorkspaceSyncs, syncUserWorkspace } from "./workers/syncWorker";
 
 const connection = createRedis();
 const siteConnection = createRedis();
@@ -12,6 +13,9 @@ const siteConnection = createRedis();
 const worker = new Worker(
   "source-sync",
   async (job) => {
+    if (job.name === "workspace-sync") {
+      return syncUserWorkspace(String(job.data.userId), String(job.data.revision));
+    }
     const connectionId = String(job.data.connectionId);
     const reason = String(job.data.reason || "queued");
     logger.info("worker_job_start", { jobId: job.id, connectionId, reason });
@@ -54,6 +58,21 @@ const siteWorker = new Worker(
   { connection: siteConnection, concurrency: 2 }
 );
 
+async function queueDueWorkspaces() {
+  try {
+    const due = await dueWorkspaceSyncs();
+    const results = await Promise.allSettled(due.map(({ userId, revision }) => enqueueWorkspaceSync(userId, revision)));
+    const failed = results.filter((result) => result.status === "rejected").length;
+    if (failed) logger.warn("workspace_schedule_enqueue_failed", { failed });
+  } catch {
+    logger.error("workspace_schedule_failed");
+  }
+}
+
+const workspaceSchedule = setInterval(() => void queueDueWorkspaces(), 60_000);
+workspaceSchedule.unref();
+void queueDueWorkspaces();
+
 siteWorker.on("failed", (job, error) => {
   logger.error("site_job_failed", { jobId: job?.id, message: error.message });
 });
@@ -75,6 +94,7 @@ let shuttingDown = false;
 async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(workspaceSchedule);
   logger.info("worker_shutdown_start", { signal });
 
   const force = setTimeout(() => {

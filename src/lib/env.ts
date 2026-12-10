@@ -47,6 +47,15 @@ const schema = z.object({
   CRON_SECRET: isProd ? strongSecret("CRON_SECRET") : z.string().default("dev-cron-secret-not-for-production"),
 
   APP_URL: z.string().url("APP_URL must be an absolute URL, e.g. https://example.com").default("http://localhost:3000"),
+  // "preview" works out every website change but never sends it. Defaults to
+  // preview on localhost and live everywhere else.
+  SITE_DELIVERY: z.enum(["live", "preview"]).optional(),
+  ENCRYPTION_SECRET: strongSecret("ENCRYPTION_SECRET").optional(),
+  PRIMARY_TOKEN_KEY: z.string().default("apiKey"),
+  SECONDARY_TOKEN_KEY: z.string().default("secondaryApiKey"),
+  WORKSPACE_SYNC_BASE_URL: z.url().optional(),
+  WORKSPACE_SYNC_PRIMARY_HEADER: z.string().default("Authorization"),
+  WORKSPACE_SYNC_SECONDARY_HEADER: z.string().default("X-Secondary-API-Key"),
 
   GITHUB_CLIENT_ID: z.string().optional(),
   GITHUB_CLIENT_SECRET: z.string().optional(),
@@ -66,12 +75,23 @@ const schema = z.object({
 
   LINKEDIN_CLIENT_ID: z.string().optional(),
   LINKEDIN_CLIENT_SECRET: z.string().optional(),
+  LINKEDIN_MEMBER_READ: z.enum(["true", "false"]).default("false"),
   // LinkedIn versions its API by month. Pin it so a LinkedIn-side change never
   // silently alters request semantics; bump deliberately.
   LINKEDIN_API_VERSION: z.string().regex(/^\d{6}$/, "LINKEDIN_API_VERSION must be YYYYMM.").default("202608"),
 
   // ---- LLM (all optional; without a key the heuristic curator runs) ----
-  LLM_PROVIDER: z.enum(["openai", "anthropic"]).optional(),
+  LLM_PROVIDER: z.enum(["openai", "anthropic", "groq", "qwen"]).optional(),
+  GROQ_API_KEY: z.string().optional(),
+  GROQ_MODEL: z.string().default("openai/gpt-oss-120b"),
+  // Questions each member may send to the model per day.
+  AGENT_DAILY_LIMIT: z.coerce.number().int().positive().default(60),
+  QWEN_MODEL: z.string().default("qwen2.5-coder:1.5b"),
+  QWEN_BASE_URL: z.url().refine((value) => {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+      !url.username && !url.password && !url.search && !url.hash;
+  }, "QWEN_BASE_URL must refer to a local model server.").default("http://127.0.0.1:11434/v1"),
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().default("gpt-4o-mini"),
   ANTHROPIC_API_KEY: z.string().optional(),
@@ -115,6 +135,9 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
+export const siteDeliveryLive = env.SITE_DELIVERY
+  ? env.SITE_DELIVERY === "live"
+  : !["localhost", "127.0.0.1", "[::1]"].includes(new URL(env.APP_URL).hostname);
 export const githubOAuthConfigured = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET);
 /** True only when an operator set REDIS_URL, not when the localhost default applies. */
 export const redisConfigured = Boolean(process.env.REDIS_URL?.trim());

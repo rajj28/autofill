@@ -1,12 +1,16 @@
-import { prisma } from "@/lib/db";
-import { requireUser } from "@/lib/session";
-import { Card, Empty } from "@/components/ui";
-import { PortfolioEditor } from "@/components/portfolio-editor";
-import { LinkedInShare } from "@/components/linkedin-share";
-import { getLinkedInAccount } from "@/lib/linkedin/account";
-import { groupIntoSections, KIND_LABELS, sourceLabel } from "@/lib/portfolio/sections";
-import type { EvidenceKind } from "@/lib/sources/types";
+import type { Metadata } from "next";
 import Link from "next/link";
+import { LinkedInShare } from "@/components/linkedin-share";
+import { PortfolioEditor } from "@/components/portfolio-editor";
+import { SourceIcon } from "@/components/source-icon";
+import { PageTitle } from "@/components/ui";
+import { prisma } from "@/lib/db";
+import { getLinkedInAccount } from "@/lib/linkedin/account";
+import { groupIntoSections } from "@/lib/portfolio/sections";
+import { requireUser } from "@/lib/session";
+import { sourceName } from "@/lib/sources/catalog";
+
+export const metadata: Metadata = { title: "Portfolio" };
 
 export default async function PortfolioPage() {
   const user = await requireUser();
@@ -24,7 +28,7 @@ export default async function PortfolioPage() {
     }),
   ]);
 
-  // Most recent share per item, for the "previously shared" hint.
+  // Most recent share per item.
   const lastShare = new Map<string, string>();
   for (const share of shares) {
     if (share.portfolioItemId && !lastShare.has(share.portfolioItemId)) {
@@ -32,68 +36,68 @@ export default async function PortfolioPage() {
     }
   }
 
-  const sections = groupIntoSections(items);
-
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="text-xs uppercase tracking-[0.2em] text-copper-deep">Portfolio</p>
-          <h1 className="serif mt-2 text-4xl">Published from approved evidence</h1>
-          <p className="mt-2 max-w-2xl text-ink-soft">
-            Edit tone, not facts you cannot support. Items file themselves into sections by kind. Public page: /p/
-            {user.slug}
-          </p>
-        </div>
-        <Link href={`/p/${user.slug}`} className="rounded-full bg-ink px-4 py-2 text-sm text-paper">
-          View public page
-        </Link>
-      </div>
+    <>
+      <PageTitle title="Portfolio">
+        {items.length ? (
+          <>
+            What you’ve added.{" "}
+            {user.publicPortfolio ? (
+              <Link href={`/p/${user.slug}`} className="link">
+                See the public page
+              </Link>
+            ) : (
+              <Link href="/app/settings" className="link">
+                Your public page is off
+              </Link>
+            )}
+          </>
+        ) : null}
+      </PageTitle>
 
       {items.length === 0 ? (
-        <Empty
-          title="Nothing approved yet"
-          body="Review recommended discoveries first. The public page stays empty until you approve."
-          action={
-            <Link href="/app/reviews" className="text-sm text-copper-deep">
-              Open review queue
-            </Link>
-          }
-        />
+        <p>
+          Nothing here yet. Items appear once you{" "}
+          <Link href="/app" className="link">
+            approve them
+          </Link>
+          .
+        </p>
       ) : (
         <div className="space-y-10">
-          {sections.map(({ section, items: sectionItems }) => (
+          {groupIntoSections(items).map(({ section, items: sectionItems }) => (
             <section key={section.id}>
-              <div className="flex items-baseline justify-between gap-4 border-b border-ink/10 pb-2">
-                <h2 className="serif text-2xl">{section.title}</h2>
-                <span className="text-xs text-ink-soft">
-                  {sectionItems.length} item{sectionItems.length === 1 ? "" : "s"}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-ink-soft">{section.blurb}</p>
-
-              <div className="mt-4 space-y-4">
+              <h2 className="px-1">{section.title}</h2>
+              <ul className="panel mt-2.5">
                 {sectionItems.map((item) => (
-                  <Card key={item.id}>
-                    <p className="text-xs uppercase tracking-wide text-ink-soft">
-                      {sourceLabel(item.evidence.sourceType, item.evidence.payload)} ·{" "}
-                      {KIND_LABELS[item.evidence.kind as EvidenceKind] || item.evidence.kind}
-                      {item.published ? " · live" : " · hidden"}
+                  <li key={item.id} className="py-4 break-words">
+                    <h3>{item.title}</h3>
+                    <p className="flex items-center gap-1.5 text-[13px] text-soft">
+                      <SourceIcon type={item.evidence.sourceType} size={13} />
+                      {sourceName(item.evidence.sourceType, item.evidence.payload)}
+                      {item.published ? "" : " · Hidden"}
                     </p>
-                    <PortfolioEditor item={item} />
-                    <LinkedInShare
-                      portfolioItemId={item.id}
-                      connected={Boolean(linkedin)}
-                      needsReconnect={Boolean(linkedin && (linkedin.expired || !linkedin.canPublish))}
-                      alreadySharedUrl={lastShare.get(item.id) ?? null}
-                    />
-                  </Card>
+                    <p className="mt-1 line-clamp-2">{item.summary || item.description}</p>
+                    <div className="mt-2 space-y-2 text-sm">
+                      <details>
+                        <summary className="w-fit text-soft">Edit</summary>
+                        <PortfolioEditor item={item} />
+                      </details>
+                      {linkedin ? (
+                        <LinkedInShare
+                          portfolioItemId={item.id}
+                          needsReconnect={linkedin.expired || !linkedin.canPublish}
+                          alreadySharedUrl={lastShare.get(item.id) ?? null}
+                        />
+                      ) : null}
+                    </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             </section>
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 }

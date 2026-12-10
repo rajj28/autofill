@@ -1,7 +1,14 @@
 import { Octokit } from "octokit";
 import type { DiscoveredItem, SourceAdapter } from "./types";
+import { inspectProjectCode } from "../agent/code-master";
 
 const TRIVIAL_PR = /\b(typo|readme|docs?|whitespace|bump|chore|ci|lockfile)\b/i;
+/** Signing up for a free domain or a practice list is merged like any pull request, but isn't work. */
+const SIGN_UP_REPO = /^(is-a-dev\/register|js-org\/js\.org|open-domains\/register|is-a-good-dev\/register|[^/]+\/first-contributions)$/i;
+
+export function isTrivialPullRequest(title: string, repo: string) {
+  return TRIVIAL_PR.test(title) || SIGN_UP_REPO.test(repo);
+}
 
 async function withRetry<T>(fn: () => Promise<T>, tries = 3): Promise<T> {
   let last: unknown;
@@ -55,7 +62,9 @@ export const githubAdapter: SourceAdapter = {
     for (const repo of ranked) {
       if (repo.fork && (repo.stargazers_count || 0) < 5) continue;
 
-      const [languages, readme, releases] = await Promise.all([
+      const [code, languages, readme, releases] = await Promise.all([
+        inspectProjectCode(octokit, { owner: repo.owner.login, repo: repo.name, branch: repo.default_branch })
+          .catch(() => null),
         withRetry(() => octokit.rest.repos.listLanguages({ owner: repo.owner.login, repo: repo.name }))
           .then((r) => r.data)
           .catch(() => ({})),
@@ -104,6 +113,7 @@ export const githubAdapter: SourceAdapter = {
           readmeExcerpt: readme,
           releases,
           ownerLogin: me.login,
+          code,
         },
       });
     }
@@ -134,7 +144,7 @@ export const githubAdapter: SourceAdapter = {
           repo: repoName,
           url: pr.html_url,
           labels: pr.labels?.map((l) => l.name) || [],
-          trivialHint: TRIVIAL_PR.test(pr.title),
+          trivialHint: isTrivialPullRequest(pr.title, repoName),
           author: me.login,
         },
       });
