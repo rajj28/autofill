@@ -63,7 +63,9 @@ export async function getChatModel(opts: { temperature?: number } = {}): Promise
     model = new ChatOpenAI({
       apiKey: provider === "qwen" ? "local" : provider === "groq" ? env.GROQ_API_KEY : env.OPENAI_API_KEY,
       model: modelName(provider),
-      ...(provider === "qwen" ? { configuration: { baseURL: env.QWEN_BASE_URL }, useResponsesApi: false } : {}),
+      ...(provider === "qwen"
+        ? { configuration: { baseURL: env.QWEN_BASE_URL }, useResponsesApi: false, ...(env.QWEN_REASONING ? { modelKwargs: { reasoning_effort: env.QWEN_REASONING } } : {}) }
+        : {}),
       ...(provider === "groq"
         ? {
             configuration: { baseURL: GROQ_URL },

@@ -5,10 +5,14 @@ import { detectFromSignals } from "./detect";
 import { resolveRepoToken } from "./github-app";
 import { isSourceModule } from "./ts-append";
 import { assertDeliveryLive, readRepoFile } from "./github-repo";
-import { destinationFor, inspectDestinations, inspectHandWritten, planStudiedChanges, PortfolioStudySchema, sectionForBinding, type PortfolioStudy } from "./study";
+import { inspectDestinations, inspectHandWritten, PortfolioStudySchema, sectionForBinding, type PortfolioStudy } from "./study";
 import { entryFolder } from "./folder";
+import { detectDataStore } from "./data-store";
+import { currentDeadline } from "../deadline";
+import { needsScout, scoutPlaces, scoutSettled } from "./site-scout";
 import type { PortfolioPayload } from "../portfolio/payload";
 import { inspectSiteInventory } from "./study-inventory";
+import { runSiteAgents, siteAgents, type Ask, type SiteAgentResult } from "./site-agents";
 
 type Repository = { owner: string; repo: string; branch: string };
 type StudyTarget = Repository & { id: string; study: unknown; encryptedToken: string | null };
@@ -16,7 +20,7 @@ type StudyTarget = Repository & { id: string; study: unknown; encryptedToken: st
 const MAX_FILES = 100;
 /** One file per entry, such as content/projects/*.md. Read only whole folders. */
 const MAX_ENTRY_FILES = 150;
-const STUDY_FORMAT = 3;
+const STUDY_FORMAT = 4;
 const MAX_FILE_BYTES = 400_000;
 const MAX_TOTAL_BYTES = 3_000_000;
 
@@ -24,23 +28,25 @@ function openRepository(token: string) {
   return new Octokit({ auth: token, request: { signal: AbortSignal.timeout(25_000) } });
 }
 
-export async function studyRepository(token: string, repository: Repository, previous?: unknown) {
+export async function studyRepository(token: string, repository: Repository, previous?: unknown, ask?: Ask | null) {
   const github = openRepository(token);
   const { owner, repo, branch } = repository;
   const { data: head } = await github.rest.repos.getBranch({ owner, repo, branch });
   const revision = head.commit.sha;
   const treeSha = head.commit.commit.tree.sha;
   const stored = PortfolioStudySchema.safeParse(previous);
-  if (stored.success && stored.data.revision === revision && stored.data.formatVersion === STUDY_FORMAT) return stored.data;
+  const fresh = stored.success && stored.data.revision === revision && stored.data.formatVersion === STUDY_FORMAT;
+  if (fresh && (!ask || scoutSettled(stored.data.scout) || !needsScout(stored.data))) return stored.data;
 
   const { data: tree } = await github.rest.git.getTree({ owner, repo, tree_sha: treeSha, recursive: "true" });
   const blobs = tree.tree.flatMap(({ type, mode, path, size }) =>
     type === "blob" && mode === "100644" && path ? [{ path, size: size ?? 0 }] : []
   );
+  if (fresh) return scout(stored.data, blobs.map(({ path }) => path), token, repository, ask!);
   const relevant = blobs.filter(({ path }) => {
     if (/(^|\/)(\.|node_modules\/|dist\/|build\/|vendors?\/|third[_-]party\/|fonts?\/|font-?awesome\/|fixtures\/|__tests__\/|(?:secrets?|credentials?)(?:\/|[._-](?!json$)))/i.test(path) ||
         /\.(?:test|spec|min|d)\.[jt]sx?$/i.test(path) || /(?:^|\/)(?:package-lock|manifest)\.json$/i.test(path)) return false;
-    return isSourceModule(path) || /\.(?:json|html|prisma)$/i.test(path);
+    return isSourceModule(path) || /\.(?:json|html|prisma|sql)$/i.test(path);
   });
   const prioritized = relevant.sort((a, b) =>
     Number(!/(?:^|\/)(?:package\.json|app\.[jt]sx?$|page\.[jt]sx?$|(?:projects|experience|achievements|articles|awards|portfolio)\b)/i.test(a.path)) -
@@ -89,10 +95,12 @@ export async function studyRepository(token: string, repository: Repository, pre
       // File paths still identify frameworks when the manifest does not parse.
     }
   }
+  const destinations = inspectDestinations([...files, ...entries]);
+  const store = detectDataStore(files, dependencies);
   const routes = paths.filter((path) =>
     /(?:^|\/)(?:pages\/|app\/.*(?:\/|^)(?:page|route)\.|(?:page|route)\.[jt]sx?$)|(?:^|\/)index\.html$/i.test(path)
   ).slice(0, 60);
-  return {
+  const study: PortfolioStudy = {
     revision,
     formatVersion: STUDY_FORMAT,
     scannedAt: new Date().toISOString(),
@@ -102,16 +110,43 @@ export async function studyRepository(token: string, repository: Repository, pre
     partial: tree.truncated || files.length < relevant.length,
     routes,
     databaseFiles: paths.filter((path) => /(?:\.prisma$|\.sql$|(?:^|\/)(?:drizzle|supabase|migrations)\/|(?:^|\/)(?:db|database)\.[jt]s$)/i.test(path)).slice(0, 40),
-    destinations: inspectDestinations([...files, ...entries]),
+    destinations,
     handWritten: inspectHandWritten(files),
+    // Only worth asking about when it holds projects, or nothing in the files does.
+    dataStore: store?.table ? store : null,
     ...inspectSiteInventory(files, paths, dependencies),
-  } satisfies PortfolioStudy;
+  };
+  return ask && needsScout(study) ? scout(study, paths, token, repository, ask) : study;
+}
+
+/**
+ * When the study's patterns find no place for projects, the scout agent looks for one.
+ * Out of time or unable to answer, it is asked again on the next run, since the study then has no `scout`.
+ */
+async function scout(study: PortfolioStudy, paths: string[], token: string, { owner, repo }: Repository, ask: Ask) {
+  const deadline = currentDeadline();
+  const { env } = await import("../env");
+  const time = deadline === null ? env.SITE_SCOUT_MS : Math.min(env.SITE_SCOUT_MS, deadline - Date.now() - 25_000);
+  if (time < 20_000) return study;
+  const read = async (path: string) => {
+    // A client per read: each one's time limit starts when it is made.
+    const { data } = await openRepository(token).rest.repos.getContent({ owner, repo, path, ref: study.revision });
+    return !Array.isArray(data) && data.type === "file" && "content" in data && data.encoding === "base64" ? Buffer.from(data.content, "base64").toString("utf8") : null;
+  };
+  try {
+    const found = await scoutPlaces({ ask, study, paths, read, signal: AbortSignal.timeout(time) });
+    console.info(JSON.stringify({ event: "site_scout", repo: `${owner}/${repo}`, found: found.result.found, log: found.log }));
+    return found.study;
+  } catch (error) {
+    console.warn(JSON.stringify({ event: "site_scout_failed", repo: `${owner}/${repo}`, error: String(error).slice(0, 200) }));
+    return study;
+  }
 }
 
 export async function refreshPortfolioStudy(userId: string, target: StudyTarget) {
-  const study = await studyRepository(await resolveRepoToken(userId, target), target, target.study);
+  const study = await studyRepository(await resolveRepoToken(userId, target), target, target.study, await siteAgents());
   const previous = PortfolioStudySchema.safeParse(target.study);
-  if (!previous.success || previous.data.revision !== study.revision || previous.data.formatVersion !== study.formatVersion) {
+  if (!previous.success || previous.data.revision !== study.revision || previous.data.formatVersion !== study.formatVersion || (study.scout && JSON.stringify(previous.data.scout) !== JSON.stringify(study.scout))) {
     await prisma.siteTarget.updateMany({
       where: { id: target.id, owner: target.owner, repo: target.repo, branch: target.branch, strategy: "study" },
       data: { study },
@@ -120,18 +155,30 @@ export async function refreshPortfolioStudy(userId: string, target: StudyTarget)
   return study;
 }
 
-export async function planRepositoryChanges(token: string, repository: Repository, study: PortfolioStudy, payload: PortfolioPayload) {
-  const paths = new Set(payload.sections.flatMap(({ id }) => {
-    const destination = destinationFor(study, id);
-    // A folder gets a new file, so there is nothing to read.
-    return destination && !destination.folder ? [destination.path] : [];
-  }));
-  const files = await Promise.all([...paths].map(async (path) => {
-    const source = await readRepoFile(token, repository.owner, repository.repo, path, study.revision);
-    if (source === null) throw new Error(`Could not load ${path} at the studied revision.`);
-    return { path, source };
-  }));
-  return planStudiedChanges(study, files, payload);
+/**
+ * Hands the projects waiting to the site agents, who plan, write, review and guard
+ * every change. Without a model nothing is written: no fixed program fills in.
+ */
+export async function planRepositoryChanges(
+  token: string,
+  repository: Repository & { mode?: string },
+  study: PortfolioStudy,
+  payload: PortfolioPayload,
+  ask?: Ask | null,
+  deadline?: number | null
+): Promise<SiteAgentResult> {
+  const agents = ask === undefined ? await siteAgents() : ask;
+  if (!agents) {
+    return { changes: new Map(), addedItems: [], additions: [], skipped: ["No AI model is set up, so the agents can't write to your website."], redirect: null, stopped: null, log: [], deferred: [] };
+  }
+  return runSiteAgents({
+    ask: agents,
+    study,
+    items: payload.sections.flatMap((section) => section.items.map((item) => ({ ...item, section: section.id }))),
+    read: (path) => readRepoFile(token, repository.owner, repository.repo, path, study.revision),
+    mode: repository.mode ?? "pr",
+    deadline,
+  });
 }
 
 export async function commitStudiedChanges(

@@ -154,3 +154,22 @@ describe("undoAddition", { timeout: 20_000 }, () => {
     expect(site.writes).toEqual([]);
   });
 });
+
+describe("undo of hand-written cards", () => {
+  const page = `export default function Projects() {\n  return (\n    <div>\n      <Card title="Old" link="https://x.dev/old" />\n    </div>\n  );\n}\n`;
+  const card = `\n      <Card title="Kiln" link="https://github.com/me/kiln" />`;
+  const at = page.indexOf(`/>`) + 2;
+  const added = page.slice(0, at) + card + page.slice(at);
+  const change = { id: "kiln", title: "Kiln", path: "src/Projects.jsx", binding: null, text: card, kind: "cards" as const };
+
+  it("takes the card out exactly", async () => {
+    const { removeAddition } = await import("./undo");
+    expect(removeAddition(added, change)).toBe(page);
+  });
+
+  it("refuses when the page was changed so that taking it out would break it", async () => {
+    const { removeAddition } = await import("./undo");
+    const edited = `const shown = 1 +${card};\n`;
+    expect(() => removeAddition(edited, change)).toThrow(/break the page/);
+  });
+});

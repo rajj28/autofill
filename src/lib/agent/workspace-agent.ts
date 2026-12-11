@@ -1,5 +1,4 @@
 import { workspaceHref } from "../workspace";
-import type { AutopilotMode } from "../portfolio/autopilot-modes";
 
 /**
  * What the workspace agent knows and how it talks about it.
@@ -27,6 +26,10 @@ export type Facts = {
   lined: number;
   /** The last change to the website, or in test mode the change that would have been made. */
   delivery: { id: string; text: string; url: string | null; items: { id: string; title: string }[] } | null;
+  /** Work added to the website with details the owner still has to fill in. */
+  missing?: { title: string; fields: string[] }[];
+  /** The database the website's code keeps its projects in, and whether the owner let Provenance read it. */
+  database?: { name: string; table: string | null; connectable: boolean; connected: boolean; problem: string | null } | null;
 };
 
 export type AgentAction = { label: string } & ({ href: string } | { ask: string } | { undo: string });
@@ -51,7 +54,28 @@ const named = (sources: SourceFact[]) => list(sources.map(({ name }) => name));
 const described = (sources: SourceFact[]) => list(sources.map(({ name, account }) => `${name} (${account})`));
 
 /** The first message: always the current situation, never a generic greeting. */
+/** Tells the owner, in the chat, which details are still placeholders on their website. */
+export function missingNote({ missing, delivery }: { missing?: Facts["missing"]; delivery?: { url: string | null } | null }): string {
+  if (!missing?.length) return "";
+  const list = missing.map(({ title, fields }) => `${title} (${fields.join(", ")})`).join("; ");
+  return ` I couldn’t find everything for ${list}, so ${missing.length === 1 && missing[0].fields.length === 1 ? "that spot is" : "those spots are"} marked “TODO: add …”. ${delivery?.url ? "Fill them in on GitHub before you merge." : "Fill them in when you can."}`;
+}
+
+/** Asks the owner, in the chat, for permission to read the database their website keeps its projects in. */
+export function databaseNote({ database }: Pick<Facts, "database">): string {
+  if (!database) return "";
+  if (database.connected) return database.problem ? ` I couldn’t read your ${database.name} database just now: ${database.problem}` : "";
+  const where = `${database.name}${database.table ? ` (the ${database.table} table)` : ""}`;
+  return database.connectable
+    ? ` Your website keeps its projects in ${where}, not only in its files. Can I connect to it? I’ll only read it, to see which projects are already there.`
+    : ` Your website keeps its projects in ${where}. I can’t read that yet, so I add projects only to its files.`;
+}
+
 export function opening(facts: Facts): string {
+  return greeting(facts) + missingNote(facts) + databaseNote(facts);
+}
+
+function greeting(facts: Facts): string {
   const { firstName, site, blocked, sources, suggested, automatic, lined } = facts;
   const checking = sources.filter(({ state }) => state === "checking");
   const failing = sources.filter(({ state }) => state === "failing");
@@ -76,10 +100,14 @@ export function opening(facts: Facts): string {
 }
 
 /** Short prompts that make sense right now. */
-export function prompts({ site, blocked, sources, suggested, automatic, lined, delivery }: Facts): AgentAction[] {
+export function prompts({ site, blocked, sources, suggested, automatic, lined, delivery, missing, database }: Facts): AgentAction[] {
   const broken = sources.find(({ state }) => state === "failing");
   const github = sources.find(({ type }) => type === "github");
   return [
+    ...(missing?.length && delivery?.url ? [{ label: "Fill in missing details", href: delivery.url }] : []),
+    ...(database?.connectable && (!database.connected || database.problem)
+      ? [{ label: database.connected ? "Fix database" : "Connect database", href: workspaceHref("sources", { setup: "website" }) }]
+      : []),
     ...(broken ? [{ label: `Fix ${broken.name}`, href: workspaceHref("sources", { setup: broken.type }) }] : []),
     ...(blocked ? [{ label: "Change website", href: workspaceHref("sources", { setup: "website" }) }] : []),
     ...(automatic && lined ? [{ label: "What’s next?", ask: "What’s next?" }] : []),
@@ -148,36 +176,6 @@ export function news(before: Snapshot, now: Snapshot): string[] {
   return messages;
 }
 
-export type Intent =
-  | { kind: "connect"; target: string }
-  | { kind: "scan"; source: string | null }
-  | { kind: "status" | "help" | "manual" }
-  | { kind: "mode"; mode: AutopilotMode }
-  /** Take something off, or never add it. */
-  | { kind: "undo"; all: boolean; source: string | null }
-  | { kind: "portfolio"; site: boolean; terms: string[] }
-  | { kind: "suggest" | "why" | "find"; source: string | null; terms: string[] };
-
-const SOURCES: [string, RegExp][] = [
-  ["website", /\b(web ?site|my site|repo(sitory)?)\b/],
-  ["github", /\bgit ?hub\b/],
-  ["gitlab", /\bgit ?lab\b/],
-  ["linkedin", /\blinked ?in\b/],
-  ["npm", /\bnpm\b/],
-  ["pypi", /\bpypi\b/],
-  ["devto", /\bdev\.?to\b/],
-  ["arxiv", /\barxiv\b/],
-  ["orcid", /\borcid\b/],
-  ["kaggle", /\bkaggle\b/],
-];
-
-const FILLER = new Set(
-  "a about use uses used using made make built wrote pick picked choose chose add added adding all am an and any anything are at be best can check could did do does else find for found from get give good have how i in is it look looking me more most my new next now of on one or please portfolio project projects put recommend recommended review search see should show site skip some something suggest suggested tell that the them there these thing things this to up want was what whats which who why will with work worth would you your".split(" ")
-);
-
-/** An open question deserves an answer in words, not only a list of matches. */
-export const isQuestion = (message: string) =>
-  /\?\s*$|^\s*(what|which|how|who|when|where|is|are|do (?:you|i|we|they|my|the|these|those|any)|does|did|can|could|would|tell|describe|compare|summari[sz]e|write|draft|explain)\b/i.test(message);
 
 /** The titles a message names. Very short ones ("DO") must match their capitals, or every "do" would count. */
 export function mentioned<T extends { title: string }>(message: string, items: T[]): T[] {
@@ -189,46 +187,4 @@ export function mentioned<T extends { title: string }>(message: string, items: T
   });
   // "Autofill Extension" is not also "Autofill".
   return found.filter((item) => !found.some((other) => other.title.length > item.title.length && words(other.title).toLowerCase().includes(words(item.title).toLowerCase())));
-}
-
-/** A request to change how much the agent does by itself. */
-function modeIn(text: string): AutopilotMode | null {
-  const no = "(dont|do not|never|stop|no need to)";
-  const alone = "(automatic(ally)?|autopilot|auto ?mode|without asking|by yourself|on your own)";
-  const has = (pattern: string) => new RegExp(pattern).test(text);
-  if (has(`\\b${no} (touch|chang|edit|updat)\\w* (my |the )?(web ?site|site|repo)`)) return "draft";
-  if (has(`\\b${no} ask`)) return "auto";
-  if (has(`\\bask me (first|before)\\b|\\b(${no}|turn off|disable)\\b.*\\b${alone}\\b|\\b${alone}\\b.*\\boff\\b|\\b${no} add(ing)? (anything|things|stuff|new)\\b|\\bstop adding$`)) return "review";
-  return has(`\\b${alone}\\b`) ? "auto" : null;
-}
-
-/** Reads a message without a model, so the agent works on deployments that have no LLM key. */
-export function understand(message: string): Intent {
-  const text = message.toLowerCase().replace(/[’']/g, "").replace(/\s+/g, " ").trim();
-  const target = SOURCES.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
-  const source = target === "website" ? null : target;
-  const terms = [
-    ...new Set(
-      SOURCES.reduce((rest, [, pattern]) => rest.replace(new RegExp(pattern, "g"), " "), text)
-        .split(/[^\p{L}\p{N}+#.-]+/u)
-        .map((word) => word.replace(/^[.-]+|[.-]+$/g, ""))
-        .filter((word) => word.length > 1 && !FILLER.has(word))
-    ),
-  ].slice(0, 6);
-
-  if (/^(hi|hello|hey|help|yo)\b[ !.]*$|what (can|do) you do|how does (this|it) work/.test(text)) return { kind: "help" };
-  if (/\b(by hand|manual(ly)?|certificates?|awards?)\b/.test(text) && /\b(add|upload|enter|import)\b/.test(text)) return { kind: "manual" };
-  const mode = modeIn(text);
-  if (mode) return { kind: "mode", mode };
-  if (/\b(undo|revert|roll ?back|skip|ignore|leave out|disconnect)\b|\b(dont|do not|never) (add|show|include)\b|^(please |can you |could you )*(remove|delete)\b|\btake\b.*\b(off|down|out)\b/.test(text)) {
-    return { kind: "undo", all: /\b(all|everything|both|them|these|those)\b/.test(text), source };
-  }
-  if (/\bwhy\b/.test(text)) return { kind: "why", source, terms };
-  if (/\b(is|are|am i|whats|what is|which)\b.*\b(connected|linked|working)\b|\b(status|progress)\b|\bwhat do you know\b/.test(text)) return { kind: "status" };
-  if (target && /\b(re)?connect\b|\blink (my|up|to)\b|\bset ?up\b/.test(text)) return { kind: "connect", target };
-  if (/\b(re)?connect\b/.test(text)) return { kind: "connect", target: "github" };
-  if (/\b(re)?(scan|sync|check|refresh)\b|\blook for\b|\banything new\b/.test(text) && terms.length === 0) return { kind: "scan", source };
-  if (/\b(on|in) my (portfolio|web ?site|site|public page)\b/.test(text) && !/\b(should|add|missing|put)\b/.test(text)) return { kind: "portfolio", site: target === "website", terms };
-  if (/\b(should|recommend|suggest|best|worth|review|add|missing|next)\b/.test(text) || !terms.length) return { kind: "suggest", source, terms };
-  return { kind: "find", source, terms };
 }

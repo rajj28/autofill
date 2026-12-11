@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { withDeadline } from "@/lib/deadline";
 import { prisma } from "@/lib/db";
 import { enqueueManySourceSyncs } from "@/lib/queue";
 import { env, inlineSync } from "@/lib/env";
@@ -49,12 +50,14 @@ export async function GET(request: NextRequest) {
   if (inlineSync) {
     const { runConnectionSync } = await import("@/lib/sync/engine");
     const deadline = Date.now() + INLINE_BUDGET_MS;
+    // Work inside a sync (such as writing to a website) must end before the function does.
+    const hardStop = Date.now() + maxDuration * 1000 - 5_000;
     let synced = 0;
     let failed = 0;
     for (const { id } of connections) {
       if (Date.now() > deadline) break;
       try {
-        await runConnectionSync(id, "cron");
+        await withDeadline(hardStop, () => runConnectionSync(id, "cron"));
         synced += 1;
       } catch {
         failed += 1; // recorded on the connection by runConnectionSync

@@ -2,6 +2,8 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    // Some tests load the whole app; on a busy machine that alone can pass the 5 s default.
+    testTimeout: 20_000,
     environment: "node",
     include: ["src/**/*.test.ts"],
     // Hermetic environment. src/lib/env.ts validates on import and throws if

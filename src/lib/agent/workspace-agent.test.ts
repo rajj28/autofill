@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { delivered, isQuestion, mentioned, news, opening, prompts, snapshot, understand, type Facts, type SourceFact } from "./workspace-agent";
+import { delivered, mentioned, missingNote, databaseNote, news, opening, prompts, snapshot, type Facts, type SourceFact } from "./workspace-agent";
 
 const github = (state: SourceFact["state"]): SourceFact => ({ id: "c1", type: "github", name: "GitHub", account: "octocat", state, checked: null });
 const facts = (partial: Partial<Facts> = {}): Facts => ({ firstName: "Sam", site: null, blocked: null, sources: [], suggested: 0, added: 0, automatic: false, lined: 0, delivery: null, ...partial });
@@ -96,42 +96,45 @@ describe("delivered", () => {
   });
 });
 
-describe("isQuestion", () => {
-  it("separates questions from searches", () => {
-    expect(isQuestion("Which of these suits a backend role?")).toBe(true);
-    expect(isQuestion("write a short intro about my work")).toBe(true);
-    expect(isQuestion("react projects")).toBe(false);
-    expect(isQuestion("do you add things automatically")).toBe(true);
-    expect(isQuestion("do it automatically")).toBe(false);
-    expect(isQuestion("do not ask me")).toBe(false);
+describe("missing details", () => {
+  const missing = [{ title: "Kiln", fields: ["year", "role"] }];
+  const delivery = { id: "d1", text: "", url: "https://github.com/o/r/pull/3", items: [] };
+
+  it("tells the owner in the chat which details are placeholders", () => {
+    const text = opening(facts({ site: "o/r", missing, delivery, sources: [github("ok")] }));
+    expect(text).toContain("Kiln (year, role)");
+    expect(text).toContain("TODO: add");
+    expect(text).toContain("before you merge");
+  });
+
+  it("offers a link to fill them in", () => {
+    expect(prompts(facts({ site: "o/r", missing, delivery }))[0]).toEqual({ label: "Fill in missing details", href: delivery.url });
+  });
+
+  it("says nothing when nothing is missing", () => {
+    expect(missingNote({ missing: [], delivery })).toBe("");
   });
 });
 
-describe("understand", () => {
-  it.each([
-    ["hi", { kind: "help" }],
-    ["Is GitHub connected?", { kind: "status" }],
-    ["connect my github", { kind: "connect", target: "github" }],
-    ["reconnect LinkedIn", { kind: "connect", target: "linkedin" }],
-    ["connect my website", { kind: "connect", target: "website" }],
-    ["Check for new work", { kind: "scan", source: null }],
-    ["Check GitHub now", { kind: "scan", source: "github" }],
-    ["What’s on my portfolio?", { kind: "portfolio", site: false, terms: [] }],
-    ["add a certificate by hand", { kind: "manual" }],
-    ["can you add things automatically?", { kind: "mode", mode: "auto" }],
-    ["don’t ask me, just do it", { kind: "mode", mode: "auto" }],
-    ["ask me first", { kind: "mode", mode: "review" }],
-    ["Don't add anything without asking", { kind: "mode", mode: "review" }],
-    ["turn autopilot off", { kind: "mode", mode: "review" }],
-    ["don't touch my website", { kind: "mode", mode: "draft" }],
-    ["undo", { kind: "undo", all: false, source: null }],
-    ["Undo all of them", { kind: "undo", all: true, source: null }],
-    ["take Xp off my website", { kind: "undo", all: false, source: null }],
-    ["don’t add Repo Radar", { kind: "undo", all: false, source: null }],
-    ["What should I add?", { kind: "suggest", source: null, terms: [] }],
-    ["what should I add from github", { kind: "suggest", source: "github", terms: [] }],
-    ["add the solar charger", { kind: "suggest", source: null, terms: ["solar", "charger"] }],
-    ["why did you pick tiny-router?", { kind: "why", source: null, terms: ["tiny-router"] }],
-    ["find my react projects", { kind: "find", source: null, terms: ["react"] }],
-  ])("%s", (message, intent) => expect(understand(message)).toEqual(intent));
+describe("the site's database", () => {
+  const store = { name: "Supabase (Postgres)", table: "projects", connectable: true, connected: false, problem: null };
+
+  it("asks the owner, in the chat, for permission to read it", () => {
+    const text = opening(facts({ site: "o/r", database: store, sources: [github("ok")] }));
+    expect(text).toContain("Supabase (Postgres) (the projects table)");
+    expect(text).toContain("Can I connect to it? I’ll only read it");
+    expect(prompts(facts({ site: "o/r", database: store }))).toContainEqual({ label: "Connect database", href: expect.stringContaining("setup=website") });
+  });
+
+  it("stays quiet once connected, and speaks up when it can't be read", () => {
+    expect(databaseNote({ database: { ...store, connected: true } })).toBe("");
+    expect(databaseNote({ database: { ...store, connected: true, problem: "The database didn’t answer." } })).toContain("couldn’t read");
+    expect(prompts(facts({ site: "o/r", database: { ...store, connected: true, problem: "x" } }))).toContainEqual({ label: "Fix database", href: expect.any(String) });
+  });
+
+  it("doesn't ask for a database it can't read", () => {
+    const text = databaseNote({ database: { ...store, name: "Sanity", connectable: false } });
+    expect(text).not.toContain("Can I connect");
+    expect(prompts(facts({ site: "o/r", database: { ...store, connectable: false } })).map(({ label }) => label)).not.toContain("Connect database");
+  });
 });

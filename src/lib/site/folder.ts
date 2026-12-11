@@ -12,6 +12,8 @@ export type FrontmatterStyle = {
   quotes: Record<string, "'" | '"' | "">;
   /** Lists written one item per line, and with what indent; null when written inline. */
   listIndent: string | null;
+  /** Keys whose value is YAML this reader doesn't take apart (lists of objects, nested maps, block text), kept as their raw text. */
+  complex?: string[];
 };
 
 export type ParsedEntry = { data: Record<string, unknown>; body: string; style: FrontmatterStyle };
@@ -62,18 +64,35 @@ export function parseEntry(source: string): ParsedEntry | null {
       style.quotes[key[1]] = items[0]?.quote ?? "";
       continue;
     }
+    // A nested value: kept whole as text, so a project's own entry can be read and compared, never rewritten.
+    const block = () => {
+      const start = i;
+      while (i + 1 < lines.length && (/^(?:\s+\S|-\s|-$)/.test(lines[i + 1]) || (!lines[i + 1].trim() && /^\s/.test(lines[i + 2] ?? "")))) i++;
+      data[key[1]] = [raw, ...lines.slice(start + 1, i + 1)].join("\n").trim();
+      (style.complex ??= []).push(key[1]);
+    };
     if (raw === "") {
       const items: unknown[] = [];
+      const start = i;
+      let simple = true;
       while (i + 1 < lines.length && /^\s*-\s/.test(lines[i + 1])) {
         const item = /^(\s*)-\s+(.*)$/.exec(lines[++i])!;
         const parsed = scalar(item[2]);
-        if (!parsed || typeof parsed.value !== "string") return null;
+        if (!parsed || typeof parsed.value !== "string") { simple = false; break; }
         items.push(parsed.value);
         style.listIndent = item[1];
         style.quotes[key[1]] = parsed.quote;
       }
-      if (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) return null;
+      if (!simple || (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1]))) {
+        i = start;
+        block();
+        continue;
+      }
       data[key[1]] = items.length ? items : null;
+      continue;
+    }
+    if (/^(?:[|>][+-]?\d*|\{.*\})$/.test(raw)) {
+      block();
       continue;
     }
     const parsed = scalar(raw);
@@ -91,6 +110,7 @@ function yamlString(text: string, quote: "'" | '"' | "") {
 
 /** Front matter in the folder's own style. */
 export function renderEntry(data: Record<string, unknown>, body: string, style: FrontmatterStyle) {
+  if (style.complex?.length) throw new AppendError("These entries use nested front matter, which I only add by copying an entry's shape.");
   const lines = ["---"];
   for (const [key, value] of Object.entries(data)) {
     const quote = style.quotes[key] ?? "'";

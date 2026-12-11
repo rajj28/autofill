@@ -2,6 +2,7 @@ import { Queue, QueueEvents } from "bullmq";
 import IORedis from "ioredis";
 import { logger } from "./logger";
 import { env, inlineSync } from "./env";
+import { currentDeadline, withDeadline } from "./deadline";
 
 export function createRedis() {
   return new IORedis(env.REDIS_URL, {
@@ -145,15 +146,27 @@ export async function enqueueManySourceSyncs(connectionIds: string[], reason: st
  */
 export async function enqueueSitePublish(userId: string, reason: string) {
   if (inlineSync) {
-    // No worker exists, so publish now. A failure is recorded on the
+    // No worker exists. The site agents can take most of a minute, so inside a
+    // request they run after the response is sent, within the same deadline;
+    // elsewhere (scripts, tests) they run now. A failure is recorded on the
     // SiteTarget by publishToSite and must not fail the approval that caused it.
+    const deadline = currentDeadline();
+    const run = async () => {
+      try {
+        const { publishToSite } = await import("./site/publish");
+        await (deadline ? withDeadline(deadline, () => publishToSite(userId, reason)) : publishToSite(userId, reason));
+        return true;
+      } catch (error) {
+        logger.warn("site_publish_inline_failed", { userId, error: error instanceof Error ? error.message : "unknown" });
+        return false;
+      }
+    };
     try {
-      const { publishToSite } = await import("./site/publish");
-      await publishToSite(userId, reason);
+      const { after } = await import("next/server");
+      after(run);
       return true;
-    } catch (error) {
-      logger.warn("site_publish_inline_failed", { userId, error: error instanceof Error ? error.message : "unknown" });
-      return false;
+    } catch {
+      return run();
     }
   }
   try {

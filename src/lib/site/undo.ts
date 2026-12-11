@@ -1,5 +1,6 @@
 import { Octokit } from "octokit";
 import { z } from "zod";
+import { isMarkup, unbalancedBy } from "./markup";
 import { prisma } from "../db";
 import { siteDeliveryLive } from "../env";
 import { logger } from "../logger";
@@ -7,13 +8,19 @@ import { AppendError, locateJsonArray } from "./append";
 import { resolveRepoToken } from "./github-app";
 import { readRepoFile } from "./github-repo";
 import { commitStudiedChanges } from "./study-repository";
-import { isSourceModule, locateTsArray } from "./ts-append";
+import { isSourceModule, locateTsArray, syntaxErrors } from "./ts-append";
 
 /** What one publish added to the website, entry by entry. */
 export const SiteChangesSchema = z.object({
   repo: z.string(),
   items: z.array(
-    z.object({ id: z.string(), title: z.string(), path: z.string(), binding: z.string().nullable(), text: z.string().nullable() })
+    z.object({
+      id: z.string(), title: z.string(), path: z.string(), binding: z.string().nullable(), text: z.string().nullable(),
+      /** Written straight into a page beside cards like it, rather than into a list. */
+      kind: z.literal("cards").optional(),
+      /** Fields the owner still has to fill in. */
+      missing: z.array(z.string()).optional(),
+    })
   ),
 });
 type Change = z.infer<typeof SiteChangesSchema>["items"][number];
@@ -28,7 +35,7 @@ const rowsOf = (source: string, { path, binding }: Pick<Change, "path" | "bindin
   );
 
 const isListed = (source: string, change: Change) => ownFile(change) ||
-  Boolean(change.text && source.includes(change.text)) || rowsOf(source, change).some((row) => row.includes(JSON.stringify(change.title)));
+  Boolean(change.text && source.includes(change.text)) || (change.kind !== "cards" && rowsOf(source, change).some((row) => row.includes(JSON.stringify(change.title))));
 
 /** Takes one added entry out again. Refuses unless every other entry stays exactly as it is. */
 export function removeAddition(source: string, change: Change): string | null {
@@ -42,6 +49,12 @@ export function removeAddition(source: string, change: Change): string | null {
     throw new AppendError(`The entry for ${title} was edited after I added it, so I’ve left your website alone.`);
   }
   const after = source.slice(0, at) + source.slice(at + text.length);
+  if (change.kind === "cards") {
+    if (isMarkup(change.path) ? unbalancedBy(source, after).length > 0 : syntaxErrors(after, change.path).length > syntaxErrors(source, change.path).length) {
+      throw new AppendError(`Taking out ${title} would break the page, so I’ve left your website alone.`);
+    }
+    return after;
+  }
   const before = rowsOf(source, change);
   const left = rowsOf(after, change);
   const gap = left.findIndex((row, index) => row !== before[index]);

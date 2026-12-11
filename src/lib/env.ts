@@ -87,6 +87,10 @@ const schema = z.object({
   // Questions each member may send to the model per day.
   AGENT_DAILY_LIMIT: z.coerce.number().int().positive().default(60),
   QWEN_MODEL: z.string().default("qwen2.5-coder:1.5b"),
+  /** Thinking for a local reasoning model (qwen3.x): "none" is much faster on a CPU. Unset keeps the model's own default. */
+  QWEN_REASONING: z.enum(["none", "low", "medium", "high"]).optional(),
+  /** How long the scout may explore a repository; a local model on a CPU needs more than the default. */
+  SITE_SCOUT_MS: z.coerce.number().int().min(20_000).max(1_800_000).default(120_000),
   QWEN_BASE_URL: z.url().refine((value) => {
     const url = new URL(value);
     return ["http:", "https:"].includes(url.protocol) && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&

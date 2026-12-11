@@ -71,7 +71,7 @@ function parse(source: string, fileName: string) {
  * Syntactic validation via a public API. `transpileModule` reports syntax
  * diagnostics without needing a Program or type information.
  */
-function syntaxErrors(source: string, fileName: string): string[] {
+export function syntaxErrors(source: string, fileName: string): string[] {
   const result = ts.transpileModule(source, {
     fileName,
     reportDiagnostics: true,

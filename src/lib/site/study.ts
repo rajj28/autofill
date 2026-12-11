@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DataStoreSchema } from "./data-store";
 import { appendToJson, AppendError, locateJsonArray } from "./append";
 import { appendToTsArray, isSourceModule, linkTemplates, listTsArrayNames, literalLike, locateTsArray, RawCode, type LinkTemplate } from "./ts-append";
 import { inferSchema, isUsableSchema, mapItemToRow, type InferredSchema } from "./schema-infer";
@@ -46,6 +47,8 @@ export const PortfolioStudySchema = z.object({
   partial: z.boolean(),
   routes: z.array(z.string()),
   databaseFiles: z.array(z.string()),
+  /** A database or content service the site reads its projects from, instead of its files. */
+  dataStore: DataStoreSchema.nullable().optional(),
   inventory: z.array(z.object({ label: z.string(), path: z.string(), entries: z.array(z.string()), links: z.array(z.string()).optional() })).optional(),
   backends: z.array(z.object({ name: z.string(), paths: z.array(z.string()), sections: z.array(z.string()) })).optional(),
   immersive: z.boolean().optional(),
@@ -60,6 +63,8 @@ export const PortfolioStudySchema = z.object({
     entries: z.array(z.object({ title: z.string(), url: z.string().nullable() })),
     /** Fields a new entry may leave out, because the site's own code treats them as optional. */
     optional: z.array(z.string()).optional(),
+    /** Found by the scout agent, not by the study's own patterns. */
+    scouted: z.boolean().optional(),
     /** A script in the site that rewrites this list, so additions would be lost. */
     generatedBy: z.string().optional(),
     /** One file per entry, such as `content/projects/*.md`. */
@@ -77,6 +82,8 @@ export const PortfolioStudySchema = z.object({
   })),
   /** Sections written straight into a page as markup rather than kept in a list. */
   handWritten: z.array(z.object({ section: z.string(), path: z.string() })).optional(),
+  /** What the scout agent concluded, when the study's own patterns found no place for projects. Absent: not asked yet. */
+  scout: z.object({ found: z.boolean(), note: z.string(), version: z.number().int().optional() }).optional(),
 });
 
 export type PortfolioStudy = z.infer<typeof PortfolioStudySchema>;
@@ -238,7 +245,7 @@ function generatorOf(file: SiteFile, modules: SiteFile[]) {
 }
 
 /** Folders with one Markdown file per entry, such as `content/projects/*.md`. */
-function inspectFolders(files: SiteFile[], modules: SiteFile[]): Destination[] {
+function inspectFolders(files: SiteFile[], modules: SiteFile[], trusted?: string): Destination[] {
   const groups = new Map<string, { nested: boolean; mixed: boolean; entries: { name: string; path: string; parsed: ParsedEntry | null }[] }>();
   for (const file of files) {
     const at = /\.mdx?$/i.test(file.path) ? entryFolder(file.path) : null;
@@ -251,12 +258,13 @@ function inspectFolders(files: SiteFile[], modules: SiteFile[]): Destination[] {
   const destinations: Destination[] = [];
   for (const [folder, group] of groups) {
     const base = folder.split("/").at(-1)!;
-    const section = sectionForBinding(base);
+    if (trusted !== undefined && folder !== trusted) continue;
+    const section = folder === trusted ? "projects" : sectionForBinding(base);
     if (!section) continue;
     const tail = folder.split("/").slice(-2).join("/");
     const users = modules.filter(({ source }) =>
       source.includes(tail) || new RegExp(`getCollection\\(\\s*["']${escapeRe(base)}["']`).test(source));
-    if (!users.length) continue;
+    if (!users.length && folder !== trusted) continue;
     const parsed = group.entries.map(({ parsed }) => parsed);
     const records = parsed.every(Boolean) && !group.mixed ? parsed.map((entry) => entry!.data) : [];
     const schema = inferSchema(records);
@@ -334,6 +342,27 @@ export function inspectDestinations(files: SiteFile[]): Destination[] {
     }
   }
   return destinations;
+}
+
+/**
+ * Reads a projects place the scout agent found, with the same care as the ones found here:
+ * a list must be a list this file declares, a folder must hold entries whose front matter parses.
+ */
+export function inspectScouted(place: { kind: "list"; file: SiteFile; binding: string; related: SiteFile[] } | { kind: "folder"; folder: string; entries: SiteFile[] }): Destination | null {
+  if (place.kind === "folder") {
+    const [found] = inspectFolders(place.entries, [], place.folder);
+    return found?.folder ? { ...found, scouted: true } : null;
+  }
+  const { file, binding, related } = place;
+  if (!isSourceModule(file.path) || !listTsArrayNames(file.source, file.path).includes(binding)) return null;
+  const text = [file.source, ...related.map(({ source }) => source)].join("\n");
+  try {
+    const result = inspectArray(file, binding, "projects", (key) => guardedIn(text, key));
+    return result ? { ...result.destination, scouted: true } : null;
+  } catch (error) {
+    if (error instanceof AppendError) return null;
+    throw error;
+  }
 }
 
 /** Pages that write a section's cards out by hand, like several `<ProjectCard title="…" />` in Projects.js. */

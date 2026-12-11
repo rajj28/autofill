@@ -36,9 +36,11 @@ import { normalizeFilePath, parseRepoInput, verifyRepoAccess, RepoWriteError } f
 import { publishToSite } from "@/lib/site/publish";
 import { undoAddition } from "@/lib/site/undo";
 import { detectFramework } from "@/lib/site/detect";
+import { PortfolioStudySchema } from "@/lib/site/study";
 import { discoverContentSources } from "@/lib/site/content-source";
 import { refreshPortfolioStudy, studyRepository } from "@/lib/site/study-repository";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
+import { connectSiteDatabase, disconnectSiteDatabase } from "@/lib/site/site-database";
 import { installationToken, resolveRepoToken } from "@/lib/site/github-app";
 
 /**
@@ -690,6 +692,31 @@ export async function disconnectSiteAction() {
 }
 
 /** Run a repo write immediately, so the member can see it work. */
+/** Connects the database the member's site keeps its projects in, only with their permission, and only to read it. */
+export async function connectDatabaseAction(formData: FormData) {
+  const user = await requireUser();
+  const raw = String(formData.get("url") || "").trim();
+  if (formData.get("allow") !== "on") return { error: "Tick the box to give permission first." };
+  if (!raw) return { error: "Paste the database’s connection string." };
+  if (raw.length > 2_000) return { error: "That connection string is too long." };
+  const limit = await rateLimit("site:database", user.id, 8, 600);
+  if (!limit.ok) return { error: `Too many attempts. Try again in ${limit.retryAfterSeconds} seconds.` };
+  const target = await prisma.siteTarget.findUnique({ where: { userId: user.id }, select: { study: true } });
+  const study = PortfolioStudySchema.safeParse(target?.study);
+  const result = await connectSiteDatabase(user.id, raw, study.success ? study.data.dataStore?.table ?? null : null);
+  if ("error" in result) return { error: result.error };
+  logger.info("site_database_connected", { userId: user.id, entries: result.view.entries.length });
+  refreshWorkspace();
+  return { ok: true, table: result.view.table, count: result.view.entries.length };
+}
+
+export async function disconnectDatabaseAction() {
+  const user = await requireUser();
+  await disconnectSiteDatabase(user.id);
+  refreshWorkspace();
+  return { ok: true };
+}
+
 export async function publishSiteNowAction() {
   const user = await requireUser();
 

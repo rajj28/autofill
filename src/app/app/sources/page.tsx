@@ -7,6 +7,7 @@ import { EmbedSnippet } from "@/components/embed-snippet";
 import { LinkedInDisconnect } from "@/components/linkedin-connection";
 import { LinkedInCookieConnect } from "@/components/linkedin-cookie-connect";
 import { ManualImportForm } from "@/components/manual-import-form";
+import { SiteDatabaseForm } from "@/components/site-database";
 import { SiteRepoForm } from "@/components/site-delivery";
 import { SourceIcon } from "@/components/source-icon";
 import { Button, Notice, PageTitle } from "@/components/ui";
@@ -16,6 +17,7 @@ import { timeAgo } from "@/lib/format";
 import { getLinkedInAccount } from "@/lib/linkedin/account";
 import { getLinkedInSession } from "@/lib/linkedin/session";
 import { requireUser } from "@/lib/session";
+import { CONNECTABLE } from "@/lib/site/data-store";
 import { PortfolioStudySchema } from "@/lib/site/study";
 import { SOURCE_CATALOG } from "@/lib/sources/catalog";
 import { findConnectorSetup } from "@/lib/sources/setup";
@@ -39,7 +41,7 @@ type Params = { error?: string; reason?: string; setup?: string };
 
 export default async function SourcesPage({ searchParams }: { searchParams: Promise<Params> }) {
   const user = await requireUser();
-  const [params, connections, linkedin, linkedinSession, site, installation, status] = await Promise.all([
+  const [params, connections, linkedin, linkedinSession, site, database, installation, status] = await Promise.all([
     searchParams,
     prisma.sourceConnection.findMany({
       where: { userId: user.id },
@@ -49,11 +51,13 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
     getLinkedInAccount(user.id),
     getLinkedInSession(user.id),
     prisma.siteTarget.findUnique({ where: { userId: user.id } }),
+    prisma.siteDatabase.findUnique({ where: { userId: user.id }, select: { kind: true, table: true, entries: true, checkedAt: true, lastError: true } }),
     prisma.githubInstallation.findUnique({ where: { userId: user.id } }),
     loadWorkspaceStatus(user.id),
   ]);
   const opened = findConnectorSetup(params.setup)?.id;
   const study = PortfolioStudySchema.safeParse(site?.study);
+  const store = study.success ? study.data.dataStore : null;
   const scanning = new Set(status.scanning.map(({ id }) => id));
   const failing = new Set(status.failing.map(({ id }) => id));
   const stateOf = ({ id }: SourceConnection): State => (failing.has(id) ? "bad" : scanning.has(id) ? "busy" : "ok");
@@ -96,6 +100,16 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                 : null
             }
           />
+          {store || database ? (
+            <SiteDatabaseForm
+              store={{ name: store?.name ?? database!.kind, table: store?.table ?? database?.table ?? null, connectable: Boolean(database) || CONNECTABLE.has(store!.kind) }}
+              connected={
+                database
+                  ? { kind: database.kind, table: database.table, count: Array.isArray(database.entries) ? database.entries.length : 0, checkedAt: database.checkedAt, lastError: database.lastError }
+                  : null
+              }
+            />
+          ) : null}
           <details>
             <summary className="w-fit text-sm text-soft">My site isn’t on GitHub</summary>
             <div className="mt-3">

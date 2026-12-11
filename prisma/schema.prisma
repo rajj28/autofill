@@ -41,6 +41,7 @@ model User {
   workspaceIntegration WorkspaceIntegration?
   workspaceDocuments   WorkspaceDocument[]
   siteTarget      SiteTarget?
+  siteDatabase    SiteDatabase?
   githubInstall   GithubInstallation?
   sitePublishes   SitePublish[]
 }
@@ -113,11 +114,37 @@ model SiteTarget {
   lastCommitUrl   String?
   lastPublishedAt DateTime?
   lastError       String?
+  /// Set while one update to the website runs, so two never overlap.
+  publishingUntil DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 }
 
 /// Audit trail of writes into a member's own repository.
+/// The database a member's website reads its projects from, connected with their permission.
+/// Only read, to learn what is already on the site; nothing is ever written to it.
+model SiteDatabase {
+  id           String    @id @default(cuid())
+  userId       String    @unique
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// postgres or mongodb
+  kind         String
+  /// Shown to the member; the full connection string is only stored encrypted.
+  host         String
+  encryptedUrl String
+  /// When the member gave permission to read it.
+  allowedAt    DateTime
+  /// The table or collection with the projects, and its fields.
+  table        String?
+  fields       Json?
+  /// Titles and links found in it, so the agents don't add a project twice.
+  entries      Json?
+  checkedAt    DateTime?
+  lastError    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
 model SitePublish {
   id        String   @id @default(cuid())
   userId    String
