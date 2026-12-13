@@ -9,7 +9,7 @@ import { inspectDestinations, inspectHandWritten, PortfolioStudySchema, sectionF
 import { entryFolder } from "./folder";
 import { detectDataStore } from "./data-store";
 import { currentDeadline } from "../deadline";
-import { needsScout, scoutPlaces, scoutSettled } from "./site-scout";
+import { needsScout, recheckScouted, scoutPlaces } from "./site-scout";
 import type { PortfolioPayload } from "../portfolio/payload";
 import { inspectSiteInventory } from "./study-inventory";
 import { runSiteAgents, siteAgents, type Ask, type SiteAgentResult } from "./site-agents";
@@ -20,7 +20,7 @@ type StudyTarget = Repository & { id: string; study: unknown; encryptedToken: st
 const MAX_FILES = 100;
 /** One file per entry, such as content/projects/*.md. Read only whole folders. */
 const MAX_ENTRY_FILES = 150;
-const STUDY_FORMAT = 4;
+const STUDY_FORMAT = 5;
 const MAX_FILE_BYTES = 400_000;
 const MAX_TOTAL_BYTES = 3_000_000;
 
@@ -28,7 +28,19 @@ function openRepository(token: string) {
   return new Octokit({ auth: token, request: { signal: AbortSignal.timeout(25_000) } });
 }
 
-export async function studyRepository(token: string, repository: Repository, previous?: unknown, ask?: Ask | null) {
+/** Reads one file at a revision; null when it isn't a readable file. */
+function readerAt(token: string, { owner, repo }: Repository, ref: string) {
+  return async (path: string) => {
+    // A client per read: each one's time limit starts when it is made.
+    const { data } = await openRepository(token).rest.repos.getContent({ owner, repo, path, ref });
+    return !Array.isArray(data) && data.type === "file" && "content" in data && data.encoding === "base64" ? Buffer.from(data.content, "base64").toString("utf8") : null;
+  };
+}
+
+/** Which sections the scout must settle before writing: those of the entries about to be delivered. */
+export type SectionsToScout = (study: PortfolioStudy) => string[];
+
+export async function studyRepository(token: string, repository: Repository, previous?: unknown, ask?: Ask | null, sectionsFor?: SectionsToScout) {
   const github = openRepository(token);
   const { owner, repo, branch } = repository;
   const { data: head } = await github.rest.repos.getBranch({ owner, repo, branch });
@@ -36,13 +48,14 @@ export async function studyRepository(token: string, repository: Repository, pre
   const treeSha = head.commit.commit.tree.sha;
   const stored = PortfolioStudySchema.safeParse(previous);
   const fresh = stored.success && stored.data.revision === revision && stored.data.formatVersion === STUDY_FORMAT;
-  if (fresh && (!ask || scoutSettled(stored.data.scout) || !needsScout(stored.data))) return stored.data;
+  const unsettled = (study: PortfolioStudy) => ask && sectionsFor ? [...new Set(sectionsFor(study))].filter((section) => needsScout(study, section)) : [];
+  if (fresh && !unsettled(stored.data).length) return stored.data;
 
   const { data: tree } = await github.rest.git.getTree({ owner, repo, tree_sha: treeSha, recursive: "true" });
   const blobs = tree.tree.flatMap(({ type, mode, path, size }) =>
     type === "blob" && mode === "100644" && path ? [{ path, size: size ?? 0 }] : []
   );
-  if (fresh) return scout(stored.data, blobs.map(({ path }) => path), token, repository, ask!);
+  if (fresh) return scout(stored.data, blobs.map(({ path }) => path), token, repository, ask!, unsettled(stored.data));
   const relevant = blobs.filter(({ path }) => {
     if (/(^|\/)(\.|node_modules\/|dist\/|build\/|vendors?\/|third[_-]party\/|fonts?\/|font-?awesome\/|fixtures\/|__tests__\/|(?:secrets?|credentials?)(?:\/|[._-](?!json$)))/i.test(path) ||
         /\.(?:test|spec|min|d)\.[jt]sx?$/i.test(path) || /(?:^|\/)(?:package-lock|manifest)\.json$/i.test(path)) return false;
@@ -116,37 +129,47 @@ export async function studyRepository(token: string, repository: Repository, pre
     dataStore: store?.table ? store : null,
     ...inspectSiteInventory(files, paths, dependencies),
   };
-  return ask && needsScout(study) ? scout(study, paths, token, repository, ask) : study;
+  // Places the scout named at an earlier revision are re-checked by code, so a new commit doesn't cost a new scout.
+  let checked: PortfolioStudy = study;
+  if (stored.success && stored.data.formatVersion === STUDY_FORMAT && stored.data.scouts) {
+    const known = new Map([...files, ...entries].map(({ path, source }) => [path, source]));
+    const fetch = readerAt(token, repository, revision);
+    const recheck = await recheckScouted(study, stored.data, paths, async (path) => known.get(path) ?? fetch(path).catch(() => null));
+    if (recheck.log.length) console.info(JSON.stringify({ event: "site_scout_recheck_failed", repo: `${owner}/${repo}`, log: recheck.log }));
+    checked = recheck.study;
+  }
+  const sections = unsettled(checked);
+  return sections.length ? scout(checked, paths, token, repository, ask!, sections) : checked;
 }
 
 /**
- * When the study's patterns find no place for projects, the scout agent looks for one.
- * Out of time or unable to answer, it is asked again on the next run, since the study then has no `scout`.
+ * The scout agent settles where each section's entries go, checking the study's pattern finds as leads.
+ * Out of time or unable to answer, a section is asked again on the next run, since it then has no verdict.
  */
-async function scout(study: PortfolioStudy, paths: string[], token: string, { owner, repo }: Repository, ask: Ask) {
+async function scout(study: PortfolioStudy, paths: string[], token: string, repository: Repository, ask: Ask, sections: string[]) {
+  const { owner, repo } = repository;
   const deadline = currentDeadline();
   const { env } = await import("../env");
-  const time = deadline === null ? env.SITE_SCOUT_MS : Math.min(env.SITE_SCOUT_MS, deadline - Date.now() - 25_000);
-  if (time < 20_000) return study;
-  const read = async (path: string) => {
-    // A client per read: each one's time limit starts when it is made.
-    const { data } = await openRepository(token).rest.repos.getContent({ owner, repo, path, ref: study.revision });
-    return !Array.isArray(data) && data.type === "file" && "content" in data && data.encoding === "base64" ? Buffer.from(data.content, "base64").toString("utf8") : null;
-  };
-  try {
-    const found = await scoutPlaces({ ask, study, paths, read, signal: AbortSignal.timeout(time) });
-    console.info(JSON.stringify({ event: "site_scout", repo: `${owner}/${repo}`, found: found.result.found, log: found.log }));
-    return found.study;
-  } catch (error) {
-    console.warn(JSON.stringify({ event: "site_scout_failed", repo: `${owner}/${repo}`, error: String(error).slice(0, 200) }));
-    return study;
+  const read = readerAt(token, repository, study.revision);
+  // Projects first: most deliveries are projects.
+  for (const section of [...sections].sort((a, b) => Number(b === "projects") - Number(a === "projects"))) {
+    const time = deadline === null ? env.SITE_SCOUT_MS : Math.min(env.SITE_SCOUT_MS, deadline - Date.now() - 25_000);
+    if (time < 20_000) break;
+    try {
+      const found = await scoutPlaces({ ask, study, paths, read, section, signal: AbortSignal.timeout(time) });
+      console.info(JSON.stringify({ event: "site_scout", repo: `${owner}/${repo}`, section, found: found.result.found, log: found.log }));
+      study = found.study;
+    } catch (error) {
+      console.warn(JSON.stringify({ event: "site_scout_failed", repo: `${owner}/${repo}`, section, error: String(error).slice(0, 200) }));
+    }
   }
+  return study;
 }
 
-export async function refreshPortfolioStudy(userId: string, target: StudyTarget) {
-  const study = await studyRepository(await resolveRepoToken(userId, target), target, target.study, await siteAgents());
+export async function refreshPortfolioStudy(userId: string, target: StudyTarget, sectionsFor?: SectionsToScout) {
+  const study = await studyRepository(await resolveRepoToken(userId, target), target, target.study, sectionsFor ? await siteAgents() : null, sectionsFor);
   const previous = PortfolioStudySchema.safeParse(target.study);
-  if (!previous.success || previous.data.revision !== study.revision || previous.data.formatVersion !== study.formatVersion || (study.scout && JSON.stringify(previous.data.scout) !== JSON.stringify(study.scout))) {
+  if (!previous.success || previous.data.revision !== study.revision || previous.data.formatVersion !== study.formatVersion || JSON.stringify(previous.data.scouts) !== JSON.stringify(study.scouts)) {
     await prisma.siteTarget.updateMany({
       where: { id: target.id, owner: target.owner, repo: target.repo, branch: target.branch, strategy: "study" },
       data: { study },

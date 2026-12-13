@@ -147,9 +147,10 @@ async function writer() {
     try {
       const [owner, repo] = name.split("/");
       const branch = (await (await github(`repos/${name}`)).json()).default_branch as string;
-      // With the scout, as in production: it looks when the study's patterns find no place.
-      const study = await studyRepository(token, { owner, repo, branch }, undefined, ask);
-      if (study.scout) notes.push(`scout: ${study.scout.found ? "found" : "found nothing"}: ${study.scout.note}`);
+      // With the scout, as in production: it settles the place for projects, checking the pattern finds as leads.
+      const study = await studyRepository(token, { owner, repo, branch }, undefined, ask, () => ["projects"]);
+      const scouted = study.scouts?.projects;
+      if (scouted) notes.push(`scout: ${scouted.found ? "found" : "found nothing"}: ${scouted.note}`);
       const plan = await planRepositoryChanges(token, { owner, repo, branch, mode: "commit" }, study, payload);
       notes.push(...plan.log);
       if (plan.skipped.length) notes.push(`skipped: ${plan.skipped.join(" / ")}`);

@@ -13,7 +13,7 @@ import { selectNewItems } from "./content-source";
 import { deliveryEnabled, settingsOf } from "../portfolio/autopilot";
 import { withDatabaseEntries } from "./site-database";
 import { commitStudiedChanges, planRepositoryChanges, refreshPortfolioStudy } from "./study-repository";
-import { PLACEHOLDER } from "./site-agents";
+import { PLACEHOLDER, sectionsToScout } from "./site-agents";
 
 export type PublishOutcome =
   | { status: "skipped"; reason: string }
@@ -89,7 +89,9 @@ async function publishUnlocked(userId: string, reason: string, started: number):
   if (target.strategy === "study") {
     try {
       // Projects the site keeps in the member's database count as on the site too.
-      const study = await withDatabaseEntries(userId, await refreshPortfolioStudy(userId, target));
+      // The scout settles where the waiting entries' sections go before anything is written there.
+      const waiting = payload.sections.flatMap((section) => section.items.map((item) => ({ title: item.title, url: item.url, section: section.id })));
+      const study = await withDatabaseEntries(userId, await refreshPortfolioStudy(userId, target, (found) => sectionsToScout(found, waiting)));
       const token = await resolveRepoToken(userId, target);
       // The agents finish in time to commit before the request's own limit.
       const deadline = (currentDeadline() ?? started + (inlineSync ? INLINE_PUBLISH_MS : WORKER_PUBLISH_MS)) - COMMIT_RESERVE_MS;

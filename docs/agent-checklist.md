@@ -48,9 +48,9 @@ Code: `src/lib/site/site-agents.ts` (planner, writer, reviewer, safeguard), `sit
 
 ## 7. Agents vs fixed code
 - ✅ Every edit is written by the writer model; code applies its insert and checks it.
-- ⚠️ Places are found by pattern code first; the scout agent runs only when that finds nothing (fast, no tokens).
+- ✅ Pattern code only proposes places (leads). Before a delivery, the scout settles the place for each section of the entries about to go out (at most a run's worth), with the leads' files shown up front. Writers see only places it confirmed; an unchecked section waits, a section with no place is skipped with the scout's reason. *New 13 Dec.*
+- ✅ On a new revision (our own commit included), each place the scout named is re-checked by code (in tree, parses, cited titles still there); only a failed check costs a new scout run. *New 13 Dec.*
 - ✅ Chat actions are picked by a router model (`src/lib/agent/chat-router.ts`). Code only checks the pick: scan, mode, undo and add must quote the member's own words; a pick that fails twice becomes a read-only answer; earlier messages can't ask for anything; no model means nothing changes.
-- ❌ Places for every section confirmed by the scout (pattern finds as leads only): not built yet.
 - ❌ Automatic updates of existing entries (own fields only, chat notice, undo): not built yet.
 
 ## 8. Evaluation

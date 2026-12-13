@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Ask } from "./site-agents";
-import { SCOUT_VERSION, glimpse, needsScout, scoutPlaces, scoutSettled, treeView, verifyScouted } from "./site-scout";
-import { PortfolioStudySchema } from "./study";
+import { SCOUT_VERSION, glimpse, needsScout, recheckScouted, scoutPlaces, scoutSettled, treeView, verifyScouted } from "./site-scout";
+import { PortfolioStudySchema, confirmedPlaces, hasPlaceFor } from "./study";
 
 const CONFIG = `export const siteConfig = {\n  name: "Me",\n  projects: [\n    { name: "Kiln", description: "A kiln.", link: "https://x.dev/kiln" },\n    { name: "Loom & Co", description: "A loom.", link: "https://x.dev/loom" },\n  ],\n};\n`;
 const HTML = `<section id="projects">\n  <article class="card"><h3>Kiln</h3><a href="https://x.dev/kiln">Kiln</a></article>\n  <article class="card"><h3>Loom &amp; Co</h3></article>\n</section>\n`;
@@ -44,6 +44,10 @@ describe("scout", () => {
     expect(await verifyScouted(answer({ list: "projects" }), PATHS, read)).toMatchObject({ destination: { binding: "siteConfig.projects" } });
   });
 
+  it("finds the file in a renderedBy the model wrote as a description", async () => {
+    expect(await verifyScouted(answer({ renderedBy: "src/pages/index.astro (maps siteConfig.projects)" }), PATHS, read)).toMatchObject({ destination: { path: "src/config.ts" } });
+  });
+
   it("rejects titles that aren't in the file, files outside the tree and built output", async () => {
     expect(await verifyScouted(answer({ examples: ["Kiln", "Made Up"] }), PATHS, read)).toEqual({ error: expect.stringContaining('"Made Up"') });
     expect(await verifyScouted(answer({ file: "src/other.ts" }), PATHS, read)).toEqual({ error: expect.stringContaining("isn't in TREE") });
@@ -74,7 +78,8 @@ describe("scout", () => {
     expect(seen[1]).toContain("=== src/config.ts");
     expect(seen[2]).toContain("CHECKED AND IS WRONG");
     expect(result).toMatchObject({ found: true, place: { kind: "list", file: "src/config.ts", list: "siteConfig.projects" } });
-    expect(found.scout).toMatchObject({ found: true });
+    expect(found.scouts?.projects).toMatchObject({ found: true });
+    expect(found.destinations).toMatchObject([{ path: "src/config.ts", scouted: true, confirmed: true }]);
     expect(needsScout(found)).toBe(false);
   });
 
@@ -105,7 +110,90 @@ describe("scout", () => {
     const ask: Ask = async () => answer({ found: false, kind: "none", file: "", examples: [], why: "The projects come from a CMS." }) as never;
     const { study: found, result } = await scoutPlaces({ ask, study, paths: PATHS, read });
     expect(result.found).toBe(false);
-    expect(found.scout).toEqual({ found: false, note: "The projects come from a CMS.", version: SCOUT_VERSION });
+    expect(found.scouts).toEqual({ projects: { found: false, note: "The projects come from a CMS.", version: SCOUT_VERSION } });
     expect(found.destinations).toEqual([]);
   });
+
+  const lead = (over: Record<string, unknown>) => ({ path: "src/config.ts", binding: "siteConfig.projects", section: "projects", fields: ["name"], appendable: true, entries: [{ title: "Kiln", url: null }, { title: "Loom & Co", url: null }], ...over });
+
+  it("treats pattern finds as leads: shows them up front, and confirms the one the scout names", async () => {
+    const withLeads = PortfolioStudySchema.parse({ ...study, destinations: [lead({}), lead({ path: "_projects", binding: null, entries: [] })] });
+    expect(hasPlaceFor(withLeads, "projects")).toBe(false);
+    const seen: string[] = [];
+    const ask: Ask = async (_role, _schema, messages) => {
+      seen.push(messages.at(-1)!.content);
+      return answer({}) as never;
+    };
+    const { study: found, log } = await scoutPlaces({ ask, study: withLeads, paths: PATHS, read });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("LEADS");
+    expect(seen[0]).toContain("=== src/config.ts");
+    expect(seen[0]).toContain("You can read 6 more files");
+    expect(log[0]).toContain("shown leads");
+    // The named lead is confirmed in place, not added twice; the other lead stays unconfirmed and unused.
+    expect(found.destinations).toHaveLength(2);
+    expect(found.destinations[0]).toMatchObject({ path: "src/config.ts", confirmed: true });
+    expect(found.destinations[0].scouted).toBeUndefined();
+    expect(found.destinations[1].confirmed).toBeUndefined();
+    expect(confirmedPlaces(found).destinations.map(({ path }) => path)).toEqual(["src/config.ts"]);
+    expect(hasPlaceFor(found, "projects")).toBe(true);
+  });
+
+  it("leaves a wrong lead unconfirmed when the scout finds no place", async () => {
+    const withLead = PortfolioStudySchema.parse({ ...study, destinations: [lead({})] });
+    const ask: Ask = async () => answer({ found: false, kind: "none", file: "", examples: [], why: "That list is a template sample the site never shows." }) as never;
+    const { study: found } = await scoutPlaces({ ask, study: withLead, paths: PATHS, read });
+    expect(found.scouts?.projects).toMatchObject({ found: false });
+    expect(hasPlaceFor(found, "projects")).toBe(false);
+    expect(confirmedPlaces(found).destinations).toEqual([]);
+  });
+
+  it("refuses a list a script rewrites, even when the scout names it", async () => {
+    const rewritten = PortfolioStudySchema.parse({ ...study, destinations: [lead({ generatedBy: "scripts/fetch.js" })] });
+    expect(await verifyScouted(answer({}), PATHS, read, "projects", rewritten)).toEqual({ error: expect.stringContaining("scripts/fetch.js rewrites") });
+  });
+
+  it("scouts each section on its own, with that section's words", async () => {
+    const prompts: string[] = [];
+    const ask: Ask = async (_role, _schema, messages) => {
+      prompts.push(messages[0].content);
+      return answer({ kind: "cards", file: "index.html", list: "", renderedBy: "index.html" }) as never;
+    };
+    const { study: found } = await scoutPlaces({ ask, study, paths: PATHS, read, section: "experience" });
+    expect(prompts[0]).toContain("jobs and roles");
+    expect(found.scouts).toEqual({ experience: expect.objectContaining({ found: true }) });
+    expect(needsScout(found, "experience")).toBe(false);
+    expect(needsScout(found, "projects")).toBe(true);
+    expect(found.handWritten).toEqual([{ section: "experience", path: "index.html", scouted: true, confirmed: true }]);
+  });
+
+  it("re-checks a named place by code on a new revision, and leaves a broken one for the scout", async () => {
+    const ask: Ask = async () => answer({}) as never;
+    const { study: before } = await scoutPlaces({ ask, study, paths: PATHS, read });
+    expect(before.scouts?.projects?.place).toEqual({ kind: "list", file: "src/config.ts", list: "siteConfig.projects", renderedBy: "src/pages/index.astro", examples: ["Kiln", "Loom & Co"] });
+    const next = PortfolioStudySchema.parse({ ...study, revision: "r2" });
+    const { study: kept } = await recheckScouted(next, before, PATHS, read);
+    expect(kept.scouts?.projects).toEqual(before.scouts?.projects);
+    expect(hasPlaceFor(kept, "projects")).toBe(true);
+    // The owner renamed a cited project: the code can't vouch for the place any more, so the scout looks again.
+    const renamed = async (path: string) => path === "src/config.ts" ? CONFIG.replaceAll("Kiln", "Forge") : read(path);
+    const { study: lost, log } = await recheckScouted(next, before, PATHS, renamed);
+    expect(needsScout(lost)).toBe(true);
+    expect(hasPlaceFor(lost, "projects")).toBe(false);
+    expect(log[0]).toContain('"Kiln"');
+  });
+
+  it("survives a malformed answer: it costs a round, not the work so far", async () => {
+    let calls = 0;
+    const ask: Ask = async () => {
+      if (calls++ === 0) throw new Error("400 Generated JSON does not match the expected schema. See 'failed_generation' for more details.");
+      return answer({}) as never;
+    };
+    const { result, log } = await scoutPlaces({ ask, study, paths: PATHS, read });
+    expect(result.found).toBe(true);
+    expect(log[0]).toContain("malformed");
+    // Anything else, such as the service being down, still ends the scout.
+    await expect(scoutPlaces({ ask: async () => { throw new Error("503 unavailable"); }, study, paths: PATHS, read })).rejects.toThrow("503");
+  });
 });
+

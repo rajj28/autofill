@@ -5,7 +5,6 @@ import { ContentScanner } from "@/components/content-scanner";
 import { Button, Field, Notice } from "@/components/ui";
 import { timeAgo } from "@/lib/format";
 import type { PortfolioStudy } from "@/lib/site/study";
-import { destinationFor } from "@/lib/site/study-destination";
 import Link from "next/link";
 import { useActionState, useState, useTransition } from "react";
 
@@ -294,13 +293,14 @@ function StudySummary({ study }: { study: PortfolioStudy }) {
       <ul className="mt-2 space-y-1">
         {study.destinations.map((place) => {
           const full = place.capacity !== undefined && place.entries.length >= place.capacity;
-          const used = place === destinationFor(study, place.section);
+          // Only places the agent read and confirmed are written to; pattern finds wait for its check.
+          const status = full ? " (full)" : place.confirmed ? "" : study.scouts?.[place.section] ? " (not used)" : " (not checked yet)";
           return (
             <li key={`${place.path}:${place.binding ?? ""}`}>
               <span className="capitalize">{place.section}</span>, {place.entries.length}{" "}
               {place.entries.length === 1 ? "entry" : "entries"} in{" "}
               <code className="text-[13px] break-all">{place.path}</code>
-              <span className="text-soft">{full ? " (full)" : used ? "" : " (not used)"}</span>
+              <span className="text-soft">{status}</span>
             </li>
           );
         })}

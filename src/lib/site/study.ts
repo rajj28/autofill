@@ -65,6 +65,8 @@ export const PortfolioStudySchema = z.object({
     optional: z.array(z.string()).optional(),
     /** Found by the scout agent, not by the study's own patterns. */
     scouted: z.boolean().optional(),
+    /** The scout read it and named it as the place for its section. Only these places are written to; pattern finds are leads. */
+    confirmed: z.boolean().optional(),
     /** A script in the site that rewrites this list, so additions would be lost. */
     generatedBy: z.string().optional(),
     /** One file per entry, such as `content/projects/*.md`. */
@@ -81,9 +83,13 @@ export const PortfolioStudySchema = z.object({
     }).optional(),
   })),
   /** Sections written straight into a page as markup rather than kept in a list. */
-  handWritten: z.array(z.object({ section: z.string(), path: z.string() })).optional(),
-  /** What the scout agent concluded, when the study's own patterns found no place for projects. Absent: not asked yet. */
-  scout: z.object({ found: z.boolean(), note: z.string(), version: z.number().int().optional() }).optional(),
+  handWritten: z.array(z.object({ section: z.string(), path: z.string(), scouted: z.boolean().optional(), confirmed: z.boolean().optional() })).optional(),
+  /** What the scout concluded for each section it was asked about, at this revision. Absent: not asked yet. */
+  scouts: z.record(z.string(), z.object({
+    found: z.boolean(), note: z.string(), version: z.number().int().optional(),
+    /** The place it named, so a later revision can re-check it with code instead of asking again. */
+    place: z.object({ kind: z.enum(["list", "cards", "folder"]), file: z.string(), list: z.string(), renderedBy: z.string(), examples: z.array(z.string()) }).optional(),
+  })).optional(),
 });
 
 export type PortfolioStudy = z.infer<typeof PortfolioStudySchema>;
@@ -345,19 +351,19 @@ export function inspectDestinations(files: SiteFile[]): Destination[] {
 }
 
 /**
- * Reads a projects place the scout agent found, with the same care as the ones found here:
+ * Reads a place the scout agent named for a section, with the same care as the ones found here:
  * a list must be a list this file declares, a folder must hold entries whose front matter parses.
  */
-export function inspectScouted(place: { kind: "list"; file: SiteFile; binding: string; related: SiteFile[] } | { kind: "folder"; folder: string; entries: SiteFile[] }): Destination | null {
+export function inspectScouted(place: { kind: "list"; file: SiteFile; binding: string; related: SiteFile[] } | { kind: "folder"; folder: string; entries: SiteFile[] }, section = "projects"): Destination | null {
   if (place.kind === "folder") {
     const [found] = inspectFolders(place.entries, [], place.folder);
-    return found?.folder ? { ...found, scouted: true } : null;
+    return found?.folder ? { ...found, section, scouted: true } : null;
   }
   const { file, binding, related } = place;
   if (!isSourceModule(file.path) || !listTsArrayNames(file.source, file.path).includes(binding)) return null;
   const text = [file.source, ...related.map(({ source }) => source)].join("\n");
   try {
-    const result = inspectArray(file, binding, "projects", (key) => guardedIn(text, key));
+    const result = inspectArray(file, binding, section as PortfolioSectionId, (key) => guardedIn(text, key));
     return result ? { ...result.destination, scouted: true } : null;
   } catch (error) {
     if (error instanceof AppendError) return null;
@@ -387,6 +393,24 @@ function canonicalUrl(url: string | null | undefined) {
   } catch {
     return url.trim().toLowerCase().replace(/\/+$/, "");
   }
+}
+
+/**
+ * The study as the writers see it: only places the scout confirmed. Pattern finds it didn't name stay in the study
+ * (their entries still count as on the site) but are never written to.
+ */
+export function confirmedPlaces(study: PortfolioStudy): PortfolioStudy {
+  return {
+    ...study,
+    destinations: study.destinations.filter((d) => d.confirmed),
+    handWritten: study.handWritten?.filter((h) => h.confirmed),
+  };
+}
+
+/** Whether the confirmed study has somewhere a writer may put an entry of this section. */
+export function hasPlaceFor(study: PortfolioStudy, section: string) {
+  return study.destinations.some((d) => d.confirmed && d.section === section && !d.generatedBy && (d.binding !== null || Boolean(d.folder))) ||
+    Boolean(study.handWritten?.some((h) => h.confirmed && h.section === section));
 }
 
 export function alreadyOnSite(study: PortfolioStudy, title: string, url: string | null | undefined) {

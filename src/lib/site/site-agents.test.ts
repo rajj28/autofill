@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { PLACEHOLDER, RULES, insertAfter, newFileName, parserReport, runSiteAgents, type Ask, type Role } from "./site-agents";
+import { PLACEHOLDER, RULES, insertAfter, newFileName, parserReport, runSiteAgents, sectionsToScout, type Ask, type Role } from "./site-agents";
 import { PortfolioStudySchema } from "./study";
 import type { PayloadItem } from "../portfolio/payload";
 
 const LIST = `export const projects = [\n  { title: "Old", url: "https://x.dev/old" },\n];\n`;
 const study = PortfolioStudySchema.parse({
   revision: "r", scannedAt: "", framework: "react", fileCount: 2, scannedFiles: 2, partial: false, routes: [], databaseFiles: [],
-  destinations: [{ path: "src/projects.js", binding: "projects", section: "projects", fields: ["title", "url"], appendable: true, entries: [{ title: "Old", url: "https://x.dev/old" }] }],
+  destinations: [{ path: "src/projects.js", binding: "projects", section: "projects", fields: ["title", "url"], appendable: true, entries: [{ title: "Old", url: "https://x.dev/old" }], confirmed: true }],
+  // The scout confirmed the projects list, and a hand-written page for talks.
+  handWritten: [{ section: "talks", path: "src/talks.html", confirmed: true }],
+  scouts: { projects: { found: true, note: "" }, talks: { found: true, note: "" } },
 });
 const item = (id: string, title: string): PayloadItem & { section: string } => ({
   id, title, url: `https://github.com/me/${id}`, summary: `${title} summary.`, description: `${title} description.`, role: null, impact: null,
@@ -33,7 +36,7 @@ const run = (ask: Ask, items = [item("kiln", "Kiln")], mode = "commit", deadline
   runSiteAgents({ ask, study, items, mode, deadline, read: async (path) => (path === "src/projects.js" ? LIST : null) });
 const folderStudy = PortfolioStudySchema.parse({
   ...study,
-  destinations: [{ path: "content/projects", binding: null, section: "projects", fields: ["title"], appendable: true, entries: [{ title: "Old", url: null }],
+  destinations: [{ path: "content/projects", binding: null, section: "projects", fields: ["title"], appendable: true, entries: [{ title: "Old", url: null }], confirmed: true,
     folder: { nested: false, extension: ".md", names: ["old"], keys: ["title"], fieldMap: { title: "title" }, samples: [{ title: "Old" }], fixed: {}, body: false, style: { quotes: {}, listIndent: null } } }],
 });
 
@@ -291,4 +294,35 @@ describe("the writer's tool", () => {
     expect(parserReport("src/a.js", "const a = [1];", "const a = [1,, {];")).toMatch(/^Syntax errors: 0 before/);
     expect(parserReport("src/a.js", "const a = [1];", "const a = [1, 2];")).toMatch(/^Parses/);
   });
+
+  it("writes only to places the scout confirmed: an unchecked section waits, one with no place is skipped", async () => {
+    const { ask, roles } = script({});
+    const leadsOnly = PortfolioStudySchema.parse({
+      ...study,
+      destinations: [{ ...study.destinations[0], confirmed: undefined }, { ...study.destinations[0], path: "src/jobs.js", section: "experience", confirmed: undefined }],
+      handWritten: [],
+      scouts: { projects: { found: false, note: "That list is a sample the site never shows." } },
+    });
+    const result = await runSiteAgents({ ask, study: leadsOnly, items: [item("kiln", "Kiln"), { ...item("job", "Job"), section: "experience" }], mode: "commit", read: async () => LIST });
+    expect(roles()).toEqual([]);
+    expect(result.changes.size).toBe(0);
+    expect(result.skipped).toEqual(["Kiln: the site has no place for its projects (That list is a sample the site never shows.)"]);
+    expect(result.deferred).toEqual(["Job"]);
+    expect(result.log[0]).toContain("not scouted yet: experience");
+  });
+
+  it("asks the scout only about sections of entries not already on the site, at most a run's worth", () => {
+    const entries = [{ title: "Old", url: null, section: "talks" }, { title: "A", url: null, section: "projects" }, { title: "B", url: null, section: "projects" }, { title: "C", url: null, section: "writing" }, { title: "D", url: null, section: "experience" }];
+    expect(sectionsToScout(study, entries)).toEqual(["projects", "writing"]);
+  });
+
+  it("sends a decline over a missing fact back once with rule 3, and keeps a second one", async () => {
+    const gap = { after: "", insert: "", decline: "The required boolean field 'active' is not provided in FACTS." };
+    const { ask, roles } = script({ planner: [{ steps: [add("kiln")], risks: [] }], writer: [gap, gap] });
+    const result = await run(ask);
+    expect(roles()).toEqual(["planner", "writer", "writer"]);
+    expect(result.log.some((line) => line.includes("sent back"))).toBe(true);
+    expect(result.skipped[0]).toContain("'active'");
+  });
 });
+

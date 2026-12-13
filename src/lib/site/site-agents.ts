@@ -27,7 +27,7 @@ import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { parseEntry, renderEntry } from "./folder";
 import { isSourceModule } from "./ts-append";
-import { alreadyOnSite, type PortfolioStudy } from "./study";
+import { alreadyOnSite, confirmedPlaces, hasPlaceFor, type PortfolioStudy } from "./study";
 import type { PayloadItem } from "../portfolio/payload";
 
 export type Role = "planner" | "writer" | "reviewer" | "safeguard" | "scout";
@@ -37,6 +37,9 @@ export type Ask = <T extends z.ZodTypeAny>(role: Role, schema: T, messages: Mess
 
 /** Marks a field the owner has to fill in; findable on GitHub. */
 export const PLACEHOLDER = "TODO: add ";
+const GAP = "A field FACTS can't fill is not a reason to decline (rule 3).";
+/** A decline that only says a fact is missing. */
+const GAP_DECLINE = /\b(?:missing|required|not (?:provided|given|in FACTS)|no (?:value|fact)s? for|can(?:no|')t be (?:safely )?(?:inferred|filled|determined))\b/i;
 
 export const RULES = `Strict rules for every agent that works on someone's website. Breaking any of them means stop.
 1. Only add. Never change, move or delete existing code, text or files.
@@ -147,7 +150,8 @@ const TRIES = 3;
 const BROKEN = /^(?:Syntax errors|Not valid JSON|Front matter does not parse|Tags don\x27t balance)/;
 const json = (value: unknown) => JSON.stringify(value, null, 1);
 
-const malformed = (error: unknown) => /validate JSON|failed_generation|OUTPUT_PARSING|Failed to parse|json_validate|model called a tool/i.test(String(error));
+/** The model's answer didn't fit the schema (after its own retries); the caller may ask again with feedback. */
+export const malformed = (error: unknown) => /validate JSON|failed_generation|OUTPUT_PARSING|Failed to parse|json_validate|model called a tool/i.test(String(error));
 
 /** The AI service won't answer again until later (its daily limit): the work waits for the next run. */
 export class ModelBusyError extends Error {
@@ -194,10 +198,11 @@ export async function siteAgents(): Promise<Ask | null> {
     });
     const doer = groq(env.GROQ_MODEL, 2048);
     const checker = groq(process.env.SITE_REVIEW_MODEL ?? "qwen/qwen3.8-27b", 1536);
-    models.set("planner", doer).set("writer", doer).set("scout", doer).set("reviewer", checker).set("safeguard", checker);
+    // The scout's answer is checked by code, not by a model, so it can share the checker's family. On real sites (13 Dec)
+    // qwen kept to the schema where gpt-oss broke it, and this keeps gpt-oss's small daily allowance for planning and writing.
+    models.set("planner", doer).set("writer", doer).set("scout", checker).set("reviewer", checker).set("safeguard", checker);
     const standIn = groq(process.env.SITE_REVIEW_FALLBACK ?? "openai/gpt-oss-20b", 1536);
-    // gpt-oss sometimes calls a built-in tool or breaks the schema; the scout then hands over to a different family.
-    standIns.set("reviewer", standIn).set("safeguard", standIn).set("scout", checker);
+    standIns.set("reviewer", standIn).set("safeguard", standIn).set("scout", doer);
   } else {
     const chat = await getChatModel({ temperature: 0 });
     if (!chat) return null;
@@ -363,7 +368,12 @@ const State = Annotation.Root({
 });
 type S = typeof State.State;
 
-export async function runSiteAgents(input: {
+/** The sections the scout must settle before this run: those of the entries the agents would take next. */
+export function sectionsToScout(study: PortfolioStudy, items: { title: string; url: string | null; section: string }[]) {
+  return [...new Set(items.filter((item) => !alreadyOnSite(study, item.title, item.url)).slice(0, MOST).map((item) => item.section))];
+}
+
+type RunInput = {
   ask: Ask;
   study: PortfolioStudy;
   items: (PayloadItem & { section: string })[];
@@ -372,7 +382,30 @@ export async function runSiteAgents(input: {
   mode: string;
   /** When the work must be over (epoch ms). Past it, nothing new starts and the rest waits for the next run. */
   deadline?: number | null;
-}): Promise<SiteAgentResult> {
+};
+
+/**
+ * Pattern finds are only leads: the agents write only to places the scout confirmed. An entry whose section
+ * the scout hasn't looked at yet waits; one whose section it found no place for is skipped with the scout's reason.
+ */
+export async function runSiteAgents(input: RunInput): Promise<SiteAgentResult> {
+  const fresh = input.items.filter((item) => !alreadyOnSite(input.study, item.title, item.url));
+  const confirmed = confirmedPlaces(input.study);
+  const unchecked = fresh.filter((item) => !input.study.scouts?.[item.section]);
+  const placeless = fresh.filter((item) => input.study.scouts?.[item.section] && !hasPlaceFor(input.study, item.section));
+  const ready = fresh.filter((item) => !unchecked.includes(item) && !placeless.includes(item));
+  const result = ready.length
+    ? await runOnConfirmedPlaces({ ...input, study: confirmed, items: ready })
+    : { changes: new Map(), addedItems: [], additions: [], skipped: [], redirect: null, stopped: null, log: [], deferred: [] } satisfies SiteAgentResult;
+  return {
+    ...result,
+    skipped: [...placeless.map((item) => `${item.title}: the site has no place for its ${item.section} (${input.study.scouts![item.section].note})`), ...result.skipped],
+    deferred: [...result.deferred, ...unchecked.map((item) => item.title)],
+    log: [...(unchecked.length ? [`not scouted yet: ${[...new Set(unchecked.map((item) => item.section))].join(", ")}`] : []), ...result.log],
+  };
+}
+
+async function runOnConfirmedPlaces(input: RunInput): Promise<SiteAgentResult> {
   const { study, read } = input;
   const empty: SiteAgentResult = { changes: new Map(), addedItems: [], additions: [], skipped: [], redirect: null, stopped: null, log: [], deferred: [] };
   // Projects whose exact link or title is already on the site never reach the agents: nothing to decide, no calls spent.
@@ -476,10 +509,14 @@ export async function runSiteAgents(input: {
     } catch (error) {
       if (timedOut(error)) return defer(state, "out of time while writing: the rest waits for the next run");
       // A malformed answer gets another try; a model that stays down means nothing is written.
-      if (state.attempt + 1 < TRIES && /validate JSON|parse|schema/i.test(String(error))) {
+      if (state.attempt + 1 < TRIES && (malformed(error) || /validate JSON|parse|schema/i.test(String(error)))) {
         return { attempt: state.attempt + 1, feedback: "Your answer wasn't valid JSON for the schema. Escape quotes, backslashes and line breaks inside strings.", log: [...state.log, `writer answer rejected: ${String(error).slice(0, 120)}`] };
       }
       return skip(state, item.title, "the writer model was unavailable, so nothing was written", `writer error: ${String(error).slice(0, 120)}`);
+    }
+    // A gap in FACTS isn't a reason to decline: rule 3 says how to write around it. Sent back once with that rule.
+    if (edit.decline.trim() && state.attempt + 1 < TRIES && !state.feedback?.startsWith(GAP) && GAP_DECLINE.test(edit.decline)) {
+      return { attempt: state.attempt + 1, feedback: `${GAP} Leave out a yes/no, number, picture, link or path field FACTS can't fill; give a text field "${PLACEHOLDER}<field>"; name each in \`missing\`. The change then goes out as a pull request the owner reviews.`, log: [...state.log, `writer declined over a gap, sent back: ${edit.decline.trim().slice(0, 120)}`] };
     }
     if (edit.decline.trim()) return skip(state, item.title, edit.decline.trim(), `writer declined ${item.title}: ${edit.decline.trim()}`);
     const done = insertAfter(source, edit);
