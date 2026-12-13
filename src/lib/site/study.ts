@@ -4,6 +4,7 @@ import { appendToJson, AppendError, locateJsonArray } from "./append";
 import { appendToTsArray, isSourceModule, linkTemplates, listTsArrayNames, literalLike, locateTsArray, RawCode, type LinkTemplate } from "./ts-append";
 import { inferSchema, isUsableSchema, mapItemToRow, type InferredSchema } from "./schema-infer";
 import { entryFolder, entryName, parseEntry, renderEntry, type ParsedEntry } from "./folder";
+import { isYaml, yamlLists } from "./yaml-list";
 import type { PayloadItem, PortfolioPayload } from "../portfolio/payload";
 import type { PortfolioSectionId } from "../portfolio/sections";
 import { destinationFor, whyNoDestination } from "./study-destination";
@@ -323,11 +324,56 @@ function inspectFolders(files: SiteFile[], modules: SiteFile[], trusted?: string
   return destinations;
 }
 
+/**
+ * A list of entries in a YAML data or config file (Jekyll, Hugo). Only the agents write here, as text the
+ * YAML check reads back, so it is never `appendable` by the code appender.
+ */
+function inspectYaml(file: SiteFile, key: string, section: PortfolioSectionId): Destination | null {
+  const list = yamlLists(file.source).find((found) => found.key === key);
+  if (!list?.items.length || list.items.some((item) => item === null)) return null;
+  const records = list.items as Record<string, unknown>[];
+  const schema = inferSchema(records);
+  if (!isUsableSchema(schema)) return null;
+  const titleKey = schema.fieldMap.title!;
+  const linkKey = schema.fieldMap.url;
+  const entries = records.slice(0, 500).flatMap((row) => {
+    const title = row[titleKey];
+    const url = linkKey ? row[linkKey] : null;
+    return typeof title === "string" ? [{ title: title.slice(0, 240), url: typeof url === "string" ? url.slice(0, 1000) : null }] : [];
+  });
+  const optional = schema.keys.filter((name) => !records.every((row) => Object.hasOwn(row, name)));
+  return { path: file.path, binding: key, section, fields: schema.keys, appendable: false, entries, optional };
+}
+
+/** A page template that reads this YAML list: Jekyll's `site.data.projects` or `site.projects`, Hugo's `.Site.Data.projects` or `.Site.Params.…`. */
+function yamlReaders(file: SiteFile, key: string, templates: SiteFile[]) {
+  const data = /(?:^|\/)_?data\/(.+)\.ya?ml$/i.exec(file.path)?.[1].replace(/\//g, ".");
+  const config = /(?:^|\/)(?:_config|config|hugo)\.ya?ml$/i.test(file.path);
+  const path = key.replace(/^params\./i, "");
+  const reads = data
+    ? new RegExp(`\\b(?:site\\.data|\\.?Site\\.Data|hugo\\.Data)\\.${escapeRe(data)}\\b|site\\.data\\[["']${escapeRe(data)}["']\\]`, "i")
+    : config && key
+      ? new RegExp(`\\bsite\\.${escapeRe(key)}\\b|\\bParams\\.${escapeRe(path)}\\b`, "i")
+      : null;
+  return reads ? templates.filter(({ source }) => reads.test(source)) : [];
+}
+
 export function inspectDestinations(files: SiteFile[]): Destination[] {
   const moduleText = files.filter(({ path }) => isSourceModule(path));
   const destinations: Destination[] = inspectFolders(files, moduleText);
+  const templates = files.filter(({ path }) => /\.(?:html|liquid)$/i.test(path));
   for (const file of files) {
     if (/\.mdx?$/i.test(file.path)) continue;
+    if (isYaml(file.path)) {
+      const stem = file.path.split("/").at(-1)!.replace(/\.[^.]+$/, "");
+      for (const { key } of yamlLists(file.source)) {
+        const section = sectionForBinding(key || stem);
+        if (!section || !yamlReaders(file, key, templates).length) continue;
+        const found = inspectYaml(file, key, section);
+        if (found) destinations.push(found);
+      }
+      continue;
+    }
     const bindings = isSourceModule(file.path) ? listTsArrayNames(file.source, file.path) : [null];
     for (const binding of bindings) {
       const filename = file.path.split("/").at(-1) ?? "";
@@ -360,6 +406,13 @@ export function inspectScouted(place: { kind: "list"; file: SiteFile; binding: s
     return found?.folder ? { ...found, section, scouted: true } : null;
   }
   const { file, binding, related } = place;
+  if (isYaml(file.path)) {
+    // A file that is one list may be named by its section ("projects") rather than by a key.
+    const keys = yamlLists(file.source).map(({ key }) => key);
+    const key = keys.includes(binding) ? binding : keys.length === 1 && keys[0] === "" ? "" : null;
+    const found = key === null ? null : inspectYaml(file, key, section as PortfolioSectionId);
+    return found ? { ...found, scouted: true } : null;
+  }
   if (!isSourceModule(file.path) || !listTsArrayNames(file.source, file.path).includes(binding)) return null;
   const text = [file.source, ...related.map(({ source }) => source)].join("\n");
   try {

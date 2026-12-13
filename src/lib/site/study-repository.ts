@@ -18,6 +18,12 @@ type Repository = { owner: string; repo: string; branch: string };
 type StudyTarget = Repository & { id: string; study: unknown; encryptedToken: string | null };
 
 const MAX_FILES = 100;
+/** YAML that can hold entry lists: Jekyll's `_data/` and `_config.yml`, Hugo's `data/` and site config. */
+const YAML_DATA = /(?:^|\/)(?:_?data\/.+|_config|config|hugo)\.ya?ml$/i;
+/** Where a Python backend names its packages, database and models. */
+const PY_DATA = /(?:^|\/)(?:requirements[\w.-]*\.txt|Pipfile|pyproject\.toml|settings\.py|models\.py|models\/[\w-]+\.py|app\.py|config\.py|db\.py|database\.py)$/i;
+/** Read first: manifests, entry pages and files named after a section. */
+const FIRST = /(?:^|\/)(?:package\.json|requirements[\w.-]*\.txt|models\.py|settings\.py|app\.[jt]sx?$|page\.[jt]sx?$|_config\.ya?ml$|(?:projects|experience|achievements|articles|awards|portfolio)\b)/i;
 /** One file per entry, such as content/projects/*.md. Read only whole folders. */
 const MAX_ENTRY_FILES = 150;
 const STUDY_FORMAT = 5;
@@ -59,11 +65,10 @@ export async function studyRepository(token: string, repository: Repository, pre
   const relevant = blobs.filter(({ path }) => {
     if (/(^|\/)(\.|node_modules\/|dist\/|build\/|vendors?\/|third[_-]party\/|fonts?\/|font-?awesome\/|fixtures\/|__tests__\/|(?:secrets?|credentials?)(?:\/|[._-](?!json$)))/i.test(path) ||
         /\.(?:test|spec|min|d)\.[jt]sx?$/i.test(path) || /(?:^|\/)(?:package-lock|manifest)\.json$/i.test(path)) return false;
-    return isSourceModule(path) || /\.(?:json|html|prisma|sql)$/i.test(path);
+    return isSourceModule(path) || /\.(?:json|html|liquid|prisma|sql)$/i.test(path) || YAML_DATA.test(path) || PY_DATA.test(path);
   });
   const prioritized = relevant.sort((a, b) =>
-    Number(!/(?:^|\/)(?:package\.json|app\.[jt]sx?$|page\.[jt]sx?$|(?:projects|experience|achievements|articles|awards|portfolio)\b)/i.test(a.path)) -
-    Number(!/(?:^|\/)(?:package\.json|app\.[jt]sx?$|page\.[jt]sx?$|(?:projects|experience|achievements|articles|awards|portfolio)\b)/i.test(b.path))
+    Number(!FIRST.test(a.path)) - Number(!FIRST.test(b.path))
   );
   let bytes = 0;
   const selected = prioritized.filter(({ size }) => {
@@ -71,7 +76,7 @@ export async function studyRepository(token: string, repository: Repository, pre
     bytes += size;
     return true;
   }).slice(0, MAX_FILES);
-  const files = [];
+  const files: { path: string; source: string }[] = [];
   for (let i = 0; i < selected.length; i += 8) {
     const batch = await Promise.all(selected.slice(i, i + 8).map(async ({ path }) => {
       const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: revision });
@@ -98,18 +103,20 @@ export async function studyRepository(token: string, repository: Repository, pre
     entries.push(...batch.filter((file) => file !== null));
   }
   const paths = blobs.map(({ path }) => path);
-  let dependencies: string[] = [];
-  const manifest = files.find(({ path }) => path === "package.json");
-  if (manifest) {
+  // A site's own manifest names its framework; a backend's or frontend's in a subfolder can name its database too.
+  const packagesOf = (path: string) => {
     try {
-      const info = JSON.parse(manifest.source);
-      dependencies = Object.keys({ ...info.dependencies, ...info.devDependencies });
+      const info = JSON.parse(files.find((file) => file.path === path)?.source ?? "{}");
+      return Object.keys({ ...info.dependencies, ...info.devDependencies });
     } catch {
-      // File paths still identify frameworks when the manifest does not parse.
+      return []; // File paths still identify frameworks when the manifest does not parse.
     }
-  }
+  };
+  const manifests = files.map(({ path }) => path).filter((path) => /(?:^|\/)package\.json$/.test(path) && !path.includes("node_modules/"));
+  const everyPackage = [...new Set(manifests.flatMap(packagesOf))];
+  const dependencies = manifests.includes("package.json") ? packagesOf("package.json") : everyPackage;
   const destinations = inspectDestinations([...files, ...entries]);
-  const store = detectDataStore(files, dependencies);
+  const store = detectDataStore(files, everyPackage);
   const routes = paths.filter((path) =>
     /(?:^|\/)(?:pages\/|app\/.*(?:\/|^)(?:page|route)\.|(?:page|route)\.[jt]sx?$)|(?:^|\/)index\.html$/i.test(path)
   ).slice(0, 60);

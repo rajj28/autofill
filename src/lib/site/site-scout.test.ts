@@ -64,6 +64,11 @@ describe("scout", () => {
     const folder = answer({ kind: "folder", file: "_projects", list: "", examples: ["Kiln", "Loom"], renderedBy: "_layouts/project.liquid" });
     expect(await verifyScouted(folder, PATHS, read)).toMatchObject({ destination: { path: "_projects", section: "projects", scouted: true } });
     expect(await verifyScouted({ ...folder, examples: ["Kiln", "Weaver"] }, PATHS, read)).toEqual({ error: expect.stringContaining('"Weaver"') });
+    // A theme's sample folder may hold one entry, with a description wrapped onto a second line.
+    const wrapped = "---\ntitle: Case Study One\nshortDescription: Lorem ipsum dolor sit amet, consetetur sadipscing elitr, sed diam\n  nonumy eirmod tempor.\n---\n\nBody.\n";
+    const one = async (path: string) => (path === "content/portfolio/case-study-one.md" ? wrapped : read(path));
+    const single = answer({ kind: "folder", file: "content/portfolio", list: "", examples: ["Case Study One"], renderedBy: "" });
+    expect(await verifyScouted(single, [...PATHS, "content/portfolio/case-study-one.md"], one)).toMatchObject({ destination: { path: "content/portfolio", scouted: true } });
   });
 
   it("reads, is told when it is wrong, and adds the place it then proves", async () => {

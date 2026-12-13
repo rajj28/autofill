@@ -50,7 +50,10 @@ export function removeAddition(source: string, change: Change): string | null {
   }
   const after = source.slice(0, at) + source.slice(at + text.length);
   if (change.kind === "cards") {
-    if (isMarkup(change.path) ? unbalancedBy(source, after).length > 0 : syntaxErrors(after, change.path).length > syntaxErrors(source, change.path).length) {
+    // A component is both: its tags must balance and its script must parse.
+    const tagsOff = isMarkup(change.path) && unbalancedBy(source, after).length > 0;
+    const codeOff = isSourceModule(change.path) && syntaxErrors(after, change.path).length > syntaxErrors(source, change.path).length;
+    if (tagsOff || codeOff) {
       throw new AppendError(`Taking out ${title} would break the page, so I’ve left your website alone.`);
     }
     return after;

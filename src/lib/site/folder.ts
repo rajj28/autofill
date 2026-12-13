@@ -95,6 +95,11 @@ export function parseEntry(source: string): ParsedEntry | null {
       block();
       continue;
     }
+    // Plain text wrapped onto indented lines (as YAML tools write long descriptions): kept whole, like a nested value.
+    if (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1]) && !/^\s*-\s/.test(lines[i + 1])) {
+      block();
+      continue;
+    }
     const parsed = scalar(raw);
     if (!parsed) return null;
     data[key[1]] = parsed.value;

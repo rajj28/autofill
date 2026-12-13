@@ -51,7 +51,36 @@ export type LocatedTsArray = {
   style: TsArrayStyle;
 };
 
-const SUPPORTED = /\.(tsx?|jsx?|mjs|cjs)$/i;
+const SUPPORTED = /\.(tsx?|jsx?|mjs|cjs|vue|svelte|astro)$/i;
+const COMPONENT = /\.(?:vue|svelte|astro)$/i;
+
+/**
+ * The script of a Vue or Svelte component (`<script>`) or an Astro page (its `---` fence), with the rest blanked to
+ * spaces: offsets and lines stay those of the file, so a list found here is written into the file itself.
+ */
+export function scriptOf(source: string, fileName: string): string {
+  if (!COMPONENT.test(fileName)) return source;
+  const keep: [number, number][] = [];
+  if (/\.astro$/i.test(fileName)) {
+    const fence = /^(\s*---\r?\n)([\s\S]*?)\r?\n---/.exec(source);
+    if (fence) keep.push([fence[1].length, fence[1].length + fence[2].length]);
+  } else {
+    for (const script of source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+      const start = script.index + script[0].length - "</script>".length - script[1].length;
+      keep.push([start, start + script[1].length]);
+    }
+  }
+  const blank = (text: string) => text.replace(/[^\r\n]/g, " ");
+  let code = "";
+  let at = 0;
+  for (const [start, end] of keep) {
+    code += blank(source.slice(at, start)) + source.slice(start, end);
+    at = end;
+  }
+  return code + blank(source.slice(at));
+}
+
+const scriptName = (fileName: string) => (COMPONENT.test(fileName) ? `${fileName}.ts` : fileName);
 
 export function isSourceModule(path: string) {
   return SUPPORTED.test(path);
@@ -59,8 +88,8 @@ export function isSourceModule(path: string) {
 
 function parse(source: string, fileName: string) {
   return ts.createSourceFile(
-    fileName,
-    source,
+    scriptName(fileName),
+    scriptOf(source, fileName),
     ts.ScriptTarget.Latest,
     /* setParentNodes */ true,
     fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
@@ -72,8 +101,8 @@ function parse(source: string, fileName: string) {
  * diagnostics without needing a Program or type information.
  */
 export function syntaxErrors(source: string, fileName: string): string[] {
-  const result = ts.transpileModule(source, {
-    fileName,
+  const result = ts.transpileModule(scriptOf(source, fileName), {
+    fileName: scriptName(fileName),
     reportDiagnostics: true,
     compilerOptions: { target: ts.ScriptTarget.Latest, jsx: ts.JsxEmit.Preserve, allowJs: true },
   });

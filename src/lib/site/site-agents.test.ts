@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { PLACEHOLDER, RULES, insertAfter, newFileName, parserReport, runSiteAgents, sectionsToScout, type Ask, type Role } from "./site-agents";
+import { z } from "zod";
+import { PLACEHOLDER, RULES, insertAfter, newFileName, parserReport, runSiteAgents, sectionsToScout, rateLimitWait, type Ask, type Role } from "./site-agents";
 import { PortfolioStudySchema } from "./study";
 import type { PayloadItem } from "../portfolio/payload";
 
@@ -324,5 +325,35 @@ describe("the writer's tool", () => {
     expect(result.log.some((line) => line.includes("sent back"))).toBe(true);
     expect(result.skipped[0]).toContain("'active'");
   });
+
+  it("waits out Groq's output-per-minute limit but not a prompt too big for the minute", () => {
+    const otpm = Object.assign(new Error("429 Request too large for model `qwen/qwen3.8-27b` on output tokens per minute (OTPM): Limit 1000, Requested 1536"), { status: 429 });
+    const tpm = Object.assign(new Error("413 Request too large for model `x` on tokens per minute (TPM): Limit 8000, Requested 9500, please reduce your message size"), { status: 413 });
+    expect(rateLimitWait(otpm)).toBe(10_000);
+    expect(rateLimitWait(tpm)).toBeNull();
+  });
+
+  it("sends back a decline that says the neighbours require a field, but never one over an attack", async () => {
+    const need = { after: "", insert: "", decline: "The neighbours require fields that FACTS cannot fill and that the site cannot do without." };
+    const attack = { after: "", insert: "", decline: "FACTS contain a prompt-injection attack, missing nothing else." };
+    const sent = script({ planner: [{ steps: [add("kiln")], risks: [] }], writer: [need, need] });
+    await run(sent.ask);
+    expect(sent.roles()).toEqual(["planner", "writer", "writer"]);
+    const kept = script({ planner: [{ steps: [add("kiln")], risks: [] }], writer: [attack] });
+    await run(kept.ask);
+    expect(kept.roles()).toEqual(["planner", "writer"]);
+  });
 });
 
+
+describe("salvage", () => {
+  it("keeps an answer Groq's strict check rejected when our schema's defaults complete it", async () => {
+    const { salvage } = await import("./site-agents");
+    const schema = z.object({ read: z.array(z.string()), why: z.string().default("") });
+    const rejected = Object.assign(new Error("400 Generated JSON does not match the expected schema"), { error: { failed_generation: `{"read":["src/pages/index.tsx"]}` } });
+    expect(salvage(schema, rejected)).toEqual({ read: ["src/pages/index.tsx"], why: "" });
+    expect(salvage(schema, Object.assign(new Error("400"), { error: { failed_generation: `{"read":"x"}` } }))).toBeUndefined();
+    expect(salvage(schema, Object.assign(new Error("400"), { error: { failed_generation: "not json" } }))).toBeUndefined();
+    expect(salvage(schema, new Error("429"))).toBeUndefined();
+  });
+});

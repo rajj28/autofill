@@ -30,6 +30,57 @@ const PACKAGES: [RegExp, DataStore["kind"], string][] = [
   [/^@strapi\//, "cms", "Strapi"],
 ];
 
+/** Python packages, from requirements.txt, Pipfile or pyproject.toml. */
+const PY_PACKAGES: [RegExp, DataStore["kind"], string][] = [
+  [/^supabase$/, "postgres", "PostgreSQL (Supabase)"],
+  [/^(?:psycopg2(?:-binary)?|psycopg|asyncpg|pg8000)$/, "postgres", "PostgreSQL"],
+  [/^(?:pymongo|mongoengine|motor|djongo|flask-pymongo|beanie|odmantic)$/, "mongodb", "MongoDB"],
+  [/^(?:mysqlclient|pymysql|mysql-connector-python)$/, "mysql", "MySQL"],
+  [/^firebase-admin$/, "firebase", "Firebase"],
+];
+
+/** A client loaded without a package: a CDN script tag or URL import, or the global it sets up. */
+const IN_CODE: [RegExp, DataStore["kind"], string][] = [
+  [/@supabase\/supabase-js|\bsupabase\.createClient\(|\.supabase\.co\b/, "postgres", "PostgreSQL (Supabase)"],
+  [/gstatic\.com\/firebasejs\/|\bfirebase\.initializeApp\(|\bfirebase\.firestore\(/, "firebase", "Firebase"],
+];
+
+/** The database a Django or SQLAlchemy app names in its settings or connection string. */
+const PY_DATABASES: [RegExp, DataStore["kind"], string][] = [
+  [/django\.db\.backends\.postgresql|["']postgres(?:ql)?(?:\+\w+)?:\/\//, "postgres", "PostgreSQL"],
+  [/django\.db\.backends\.mysql|["']mysql(?:\+\w+)?:\/\//, "mysql", "MySQL"],
+  [/["']mongodb(?:\+srv)?:\/\//, "mongodb", "MongoDB"],
+  [/django\.db\.backends\.sqlite3|["']sqlite:\/\//, "sqlite", "SQLite"],
+];
+
+const PY_MANIFEST = /(?:^|\/)(?:requirements[\w.-]*\.txt|Pipfile|pyproject\.toml)$/i;
+
+/** Package names a Python manifest lists, lower-cased. */
+function pythonPackages(source: string) {
+  return [...source.matchAll(/^\s*["']?([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:[=<>~!]=?|["',]|\s*=|$)/gm)].map((match) => match[1].toLowerCase());
+}
+
+const snake = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+
+/** Tables Python models create: Django's `app_model` (or `db_table`), SQLAlchemy's `__tablename__`, MongoEngine's collection. */
+function pythonTables(path: string, source: string) {
+  const tables: string[] = [];
+  const app = /(?:^|\/)([\w-]+)\/models(?:\/[\w-]+)?\.py$/.exec(path)?.[1].replace(/-/g, "_");
+  const classes = [...source.matchAll(/^class\s+(\w+)\(([^)]*)\)\s*:/gm)];
+  classes.forEach((match, i) => {
+    const body = source.slice(match.index + match[0].length, classes[i + 1]?.index ?? source.length);
+    const [name, bases] = [match[1], match[2]];
+    if (/\bmodels\.Model\b/.test(bases)) {
+      tables.push(/\bdb_table\s*=\s*["'](\w+)["']/.exec(body)?.[1] ?? (app ? `${app}_${name.toLowerCase()}` : name.toLowerCase()));
+    } else if (/\b(?:db\.Model|Base|SQLModel)\b/.test(bases)) {
+      tables.push(/__tablename__\s*=\s*["'](\w+)["']/.exec(body)?.[1] ?? snake(name));
+    } else if (/\b(?:Document|DynamicDocument)\b/.test(bases)) {
+      tables.push(/["']collection["']\s*:\s*["'](\w+)["']/.exec(body)?.[1] ?? snake(name));
+    }
+  });
+  return tables;
+}
+
 const PRISMA: Record<string, [DataStore["kind"], string]> = {
   postgresql: ["postgres", "PostgreSQL"], postgres: ["postgres", "PostgreSQL"], cockroachdb: ["postgres", "CockroachDB"],
   mongodb: ["mongodb", "MongoDB"], mysql: ["mysql", "MySQL"], sqlite: ["sqlite", "SQLite"],
@@ -68,11 +119,30 @@ export function detectDataStore(files: { path: string; source: string }[], depen
     found ??= [match[1], match[2]];
     if (match[1] === found[0]) evidence.push(`package ${dependency}`);
   }
+  for (const manifest of files.filter(({ path }) => PY_MANIFEST.test(path))) {
+    for (const name of pythonPackages(manifest.source)) {
+      const match = PY_PACKAGES.find(([pattern]) => pattern.test(name));
+      if (!match) continue;
+      found ??= [match[1], match[2]];
+      if (match[1] === found[0]) evidence.push(`package ${name} (${manifest.path})`);
+    }
+  }
+  for (const { path, source } of files) {
+    const rules = path.endsWith(".py") ? PY_DATABASES : /\.(?:html?|[cm]?[jt]sx?|vue|svelte|astro)$/i.test(path) ? IN_CODE : [];
+    const match = rules.find(([pattern]) => pattern.test(source));
+    if (!match) continue;
+    found ??= [match[1], match[2]];
+    if (match[1] === found[0] && !evidence.includes(path)) evidence.push(path);
+  }
   if (!found) return null;
 
   const tables: { name: string; path: string }[] = [];
   for (const { path, source } of files) {
     if (/(?:^|\/)(?:package(?:-lock)?\.json|tsconfig\.json)$/.test(path)) continue;
+    if (path.endsWith(".py")) {
+      for (const name of pythonTables(path, source)) if (projectish(name)) tables.push({ name, path });
+      continue;
+    }
     for (const pattern of TABLE_NAMES) {
       for (const match of source.matchAll(pattern)) if (projectish(match[1])) tables.push({ name: match[1], path });
     }

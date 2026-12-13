@@ -44,3 +44,26 @@ describe("the site's database", () => {
     expect(readableError(new Error("password authentication failed for user admin"), url)).toBe("The user name or password was refused.");
   });
 });
+
+describe("databases a site uses without a package in its root manifest", () => {
+  it("sees Supabase or Firebase loaded in a page", () => {
+    const page = `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script><script>const db = supabase.createClient(URL, KEY); db.from("projects").select()</script>`;
+    expect(detectDataStore([{ path: "index.html", source: page }], [])).toMatchObject({ kind: "postgres", name: "PostgreSQL (Supabase)", table: "projects", evidence: ["index.html"] });
+    const firebase = `<script src="https://www.gstatic.com/firebasejs/9.0.0/firebase-app-compat.js"></script>`;
+    expect(detectDataStore([{ path: "index.html", source: firebase }], [])?.kind).toBe("firebase");
+  });
+
+  it("reads a Django or Flask backend's packages, settings and models", () => {
+    const django = detectDataStore([
+      { path: "api/requirements.txt", source: "Django==4.2\npsycopg2-binary>=2.9\n" },
+      { path: "api/portfolio/models.py", source: "class Education(models.Model):\n    school = models.CharField()\n\nclass Project(models.Model):\n    title = models.CharField()\n" },
+    ], []);
+    expect(django).toMatchObject({ kind: "postgres", table: "portfolio_project" });
+    const flask = detectDataStore([
+      { path: "config.py", source: `SQLALCHEMY_DATABASE_URI = "mysql+pymysql://u:p@h/db"` },
+      { path: "models/models.py", source: `class PortfolioItem(db.Model):\n    id = db.Column(db.Integer)\n` },
+    ], []);
+    expect(flask).toMatchObject({ kind: "mysql", table: "portfolio_item" });
+    expect(detectDataStore([{ path: "requirements.txt", source: "flask\nrequests\n" }], [])).toBeNull();
+  });
+});
