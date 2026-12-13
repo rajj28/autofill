@@ -1,7 +1,7 @@
 import { env } from "../env";
 
 /**
- * LinkedIn integration — publishing only.
+ * LinkedIn integration — member identity and publishing by default.
  *
  * What LinkedIn actually allows a self-serve app to do (verified against
  * learn.microsoft.com/linkedin, August 2026):
@@ -13,10 +13,7 @@ import { env } from "../env";
  *     behalf of the member. Both products are self-serve in the developer portal.
  *   - Reading a member's own posts needs `r_member_social`, which LinkedIn
  *     documents as "restricted and available to approved users only". There is
- *     no self-serve path to it, so this app cannot import LinkedIn posts.
- *
- * Hence: outbound publishing is implemented, inbound discovery is not, and
- * LinkedIn evidence is captured through manual import instead.
+ *     no self-serve path to it. Approved apps can enable member reads.
  */
 
 const AUTHORIZE_URL = "https://www.linkedin.com/oauth/v2/authorization";
@@ -25,6 +22,7 @@ const USERINFO_URL = "https://api.linkedin.com/v2/userinfo";
 const POSTS_URL = "https://api.linkedin.com/rest/posts";
 
 export const LINKEDIN_SCOPES = ["openid", "profile", "email", "w_member_social"] as const;
+const requestedScopes = env.LINKEDIN_MEMBER_READ === "true" ? [...LINKEDIN_SCOPES, "r_member_social"] : LINKEDIN_SCOPES;
 
 /** LinkedIn caps post commentary at 3000 characters. */
 export const MAX_COMMENTARY = 3000;
@@ -55,7 +53,7 @@ export function authorizeUrl(state: string) {
   url.searchParams.set("client_id", env.LINKEDIN_CLIENT_ID || "");
   url.searchParams.set("redirect_uri", callbackUrl());
   url.searchParams.set("state", state);
-  url.searchParams.set("scope", LINKEDIN_SCOPES.join(" "));
+  url.searchParams.set("scope", requestedScopes.join(" "));
   return url.toString();
 }
 
@@ -100,7 +98,7 @@ export async function exchangeCode(code: string): Promise<LinkedInToken> {
   return {
     accessToken: json.access_token,
     expiresAt: new Date(Date.now() + expiresInSeconds * 1000),
-    scope: json.scope || LINKEDIN_SCOPES.join(" "),
+    scope: json.scope || requestedScopes.join(" "),
   };
 }
 

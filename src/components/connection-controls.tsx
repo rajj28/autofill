@@ -1,7 +1,7 @@
 "use client";
 
 import { disconnectSourceAction, syncNowInlineAction } from "@/app/actions";
-import { Button } from "@/components/ui";
+import { Button, Notice } from "@/components/ui";
 import { useState, useTransition } from "react";
 
 export function ConnectionControls({ id }: { id: string }) {
@@ -11,27 +11,26 @@ export function ConnectionControls({ id }: { id: string }) {
   function run(fn: () => Promise<{ error?: string } | void>) {
     setError(null);
     start(async () => {
-      const result = await fn();
-      if (result && "error" in result && result.error) setError(result.error);
+      try {
+        const result = await fn();
+        if (result?.error) setError(result.error);
+      } catch {
+        setError("That didn’t work. Try again in a minute.");
+      }
     });
   }
 
   return (
-    <div className="mt-4">
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" disabled={pending} onClick={() => run(() => syncNowInlineAction(id))}>
-          {pending ? "Syncing…" : "Sync now"}
+    <div className="mt-2 space-y-2">
+      <div className="flex gap-2">
+        <Button type="button" variant="ghost" disabled={pending} onClick={() => run(() => syncNowInlineAction(id))}>
+          {pending ? "Working…" : "Check now"}
         </Button>
-        <Button
-          type="button"
-          variant="danger"
-          disabled={pending}
-          onClick={() => run(() => disconnectSourceAction(id))}
-        >
+        <Button type="button" variant="danger" disabled={pending} onClick={() => run(() => disconnectSourceAction(id))}>
           Disconnect
         </Button>
       </div>
-      {error ? <p className="mt-2 text-sm text-[#9b2c2c]">{error}</p> : null}
+      {error ? <Notice tone="bad">{error}</Notice> : null}
     </div>
   );
 }

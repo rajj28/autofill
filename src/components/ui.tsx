@@ -1,6 +1,12 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 
+const VARIANTS = {
+  primary: "bg-accent text-white hover:bg-[#0064c8]",
+  ghost: "border border-black/15 bg-white/70 text-ink hover:bg-white",
+  danger: "text-bad hover:bg-black/[.04]",
+};
+
 export function Button({
   children,
   href,
@@ -9,18 +15,13 @@ export function Button({
 }: {
   children: ReactNode;
   href?: string;
-  variant?: "primary" | "ghost" | "danger";
+  variant?: keyof typeof VARIANTS;
 } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
-  const cls =
-    variant === "primary"
-      ? "bg-copper text-paper hover:bg-copper-deep"
-      : variant === "danger"
-        ? "bg-transparent text-[#9b2c2c] border border-[#9b2c2c]/30 hover:bg-[#9b2c2c]/8"
-        : "bg-transparent text-ink border border-ink/15 hover:bg-ink/5";
-  const className = `inline-flex items-center justify-center rounded-full px-4 py-2 text-sm font-medium transition ${cls}`;
+  const className = `inline-flex min-h-9 items-center justify-center rounded-full px-4 py-1.5 text-sm font-medium ${VARIANTS[variant]}`;
   if (href) {
+    // OAuth starts and other API routes must be real navigations, never prefetched.
     return (
-      <Link href={href} className={className}>
+      <Link href={href} className={className} prefetch={href.startsWith("/api/") ? false : undefined}>
         {children}
       </Link>
     );
@@ -32,24 +33,6 @@ export function Button({
   );
 }
 
-export function Card({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return (
-    <div className={`rounded-3xl border border-ink/10 bg-white/70 p-5 shadow-[0_1px_0_rgba(28,23,18,0.04)] ${className}`}>
-      {children}
-    </div>
-  );
-}
-
-export function Badge({ children, tone = "ink" }: { children: ReactNode; tone?: "ink" | "copper" | "pine" | "warn" }) {
-  const map = {
-    ink: "bg-ink/8 text-ink",
-    copper: "bg-copper/12 text-copper-deep",
-    pine: "bg-pine/12 text-pine",
-    warn: "bg-[#9b2c2c]/10 text-[#9b2c2c]",
-  };
-  return <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide ${map[tone]}`}>{children}</span>;
-}
-
 export function Field({
   label,
   name,
@@ -58,6 +41,9 @@ export function Field({
   defaultValue,
   required,
   textarea,
+  hint,
+  autoComplete,
+  minLength,
 }: {
   label: string;
   name: string;
@@ -66,14 +52,15 @@ export function Field({
   defaultValue?: string;
   required?: boolean;
   textarea?: boolean;
+  hint?: ReactNode;
+  autoComplete?: string;
+  minLength?: number;
 }) {
-  const inputCls =
-    "mt-1.5 w-full rounded-2xl border border-ink/12 bg-white/80 px-3.5 py-2.5 text-sm outline-none focus:border-copper";
   return (
     <label className="block text-sm">
-      <span className="text-ink-soft">{label}</span>
+      {label}
       {textarea ? (
-        <textarea name={name} defaultValue={defaultValue} placeholder={placeholder} className={`${inputCls} min-h-28`} />
+        <textarea name={name} defaultValue={defaultValue} placeholder={placeholder} className="input min-h-24" />
       ) : (
         <input
           name={name}
@@ -81,27 +68,30 @@ export function Field({
           defaultValue={defaultValue}
           placeholder={placeholder}
           required={required}
-          className={inputCls}
+          autoComplete={autoComplete}
+          minLength={minLength}
+          className="input"
         />
       )}
+      {hint ? <span className="mt-1 block text-[13px] text-soft">{hint}</span> : null}
     </label>
   );
 }
 
-export function Empty({ title, body, action }: { title: string; body: string; action?: ReactNode }) {
+/** One line of feedback. Errors interrupt a screen reader, confirmations do not. */
+export function Notice({ tone = "ok", children }: { tone?: "ok" | "bad"; children: ReactNode }) {
   return (
-    <div className="rounded-3xl border border-dashed border-ink/15 px-6 py-14 text-center">
-      <h3 className="serif text-2xl">{title}</h3>
-      <p className="mx-auto mt-2 max-w-md text-sm text-ink-soft">{body}</p>
-      {action ? <div className="mt-5">{action}</div> : null}
-    </div>
+    <p role={tone === "bad" ? "alert" : "status"} className={`text-sm ${tone === "bad" ? "text-bad" : "text-ok"}`}>
+      {children}
+    </p>
   );
 }
 
-export function statusTone(status: string) {
-  if (status === "connected") return "pine" as const;
-  if (status === "syncing") return "copper" as const;
-  if (status === "approved") return "pine" as const;
-  if (status === "pending") return "copper" as const;
-  return "warn" as const;
+export function PageTitle({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <div className="mb-8">
+      <h1>{title}</h1>
+      {children ? <div className="mt-1 text-soft">{children}</div> : null}
+    </div>
+  );
 }

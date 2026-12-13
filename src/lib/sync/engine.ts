@@ -3,9 +3,19 @@ import { decryptSecret, encryptSecret, sha256 } from "../crypto";
 import { logger } from "../logger";
 import { fingerprintOf, type ConnectionCredentials, type DiscoveredItem, type SourceType } from "../sources/types";
 import { getAdapter } from "../sources/registry";
-import { curateItem } from "../curation/ai";
+import { judgePortfolioItem } from "../agent/judge";
+import { runPortfolioWorkflow } from "../agent/workflow";
 import { shouldReopenRejected } from "./policy";
-import { applyAutopilot, settingsOf, deliveryEnabled } from "../portfolio/autopilot";
+import { addStrongest, settingsOf, deliveryEnabled } from "../portfolio/autopilot";
+import type { PortfolioStudy } from "../site/study";
+import { refreshPortfolioStudy } from "../site/study-repository";
+import type { CurationResult } from "../curation/heuristic";
+import { getPostReadCredentials } from "../linkedin/account";
+import { fetchMemberPosts } from "../linkedin/read";
+import { readLinkedInSession } from "../linkedin/session";
+import { env } from "../env";
+
+const LINKEDIN_REST_MS = 10 * 60_000;
 
 export async function runConnectionSync(connectionId: string, reason: string) {
   const connection = await prisma.sourceConnection.findUnique({
@@ -20,13 +30,23 @@ export async function runConnectionSync(connectionId: string, reason: string) {
     return;
   }
 
+  const target = await prisma.siteTarget.findUnique({ where: { userId: connection.userId } });
+  const isGitHub = connection.sourceType === "github";
+  const isLinkedIn = connection.sourceType === "linkedin";
+  // A person's own session: read it rarely, however often something asks.
+  if (isLinkedIn && connection.lastSyncedAt && Date.now() - connection.lastSyncedAt.valueOf() < LINKEDIN_REST_MS) {
+    // The agent has already marked it as being checked.
+    await prisma.sourceConnection.updateMany({ where: { id: connectionId, status: "syncing" }, data: { status: "connected" } });
+    return;
+  }
+  if (isGitHub && target === null && connection.lastSyncedAt === null && ["github-oauth", "manual-connect", "cron"].includes(reason)) return;
   const log = await prisma.syncLog.create({
     data: {
       userId: connection.userId,
       connectionId,
       sourceType: connection.sourceType,
       status: "running",
-      message: reason,
+      message: isGitHub ? "Checking your portfolio structure." : reason,
     },
   });
 
@@ -36,50 +56,111 @@ export async function runConnectionSync(connectionId: string, reason: string) {
   });
 
   try {
-    const adapter = getAdapter(connection.sourceType as SourceType);
-    const credentials = connection.encryptedCredentials
+    const collect = async () => target?.strategy === "study" ? refreshPortfolioStudy(connection.userId, target) : undefined;
+    const adapter = isLinkedIn ? null : getAdapter(connection.sourceType as SourceType);
+    let credentials = connection.encryptedCredentials
       ? (JSON.parse(decryptSecret(connection.encryptedCredentials)) as ConnectionCredentials)
       : {};
-    const items = await adapter.fetch({ credentials, displayName: connection.displayName });
-    let upserts = 0;
-    let autoPublished = 0;
+    // Expiring OAuth tokens (GitLab) are refreshed up front. Rotated refresh
+    // tokens are persisted immediately: losing one would strand the connection.
+    const refreshed = adapter?.refresh ? await adapter.refresh(credentials) : null;
+    if (refreshed) {
+      credentials = refreshed;
+      await prisma.sourceConnection.update({
+        where: { id: connectionId },
+        data: { encryptedCredentials: encryptSecret(JSON.stringify(refreshed)) },
+      });
+    }
+    const sourceScan: { linkedin: "available" | "skipped" | "failed" } = { linkedin: "skipped" };
+    const fetchLinkedIn = async () => {
+      if (!isGitHub || !target) return [];
+      try {
+        if (env.LINKEDIN_MEMBER_READ !== "true") return [];
+        const reader = await getPostReadCredentials(connection.userId);
+        if (!reader) return [];
+        const posts = await fetchMemberPosts(reader.accessToken, reader.authorUrn);
+        sourceScan.linkedin = "available";
+        return posts;
+      } catch (error) {
+        sourceScan.linkedin = "failed";
+        logger.warn("linkedin_parallel_scan_failed", { error: error instanceof Error ? error.message : "Post discovery failed." });
+        return [];
+      }
+    };
+    let problem: string | null = null;
+    const inspect = async () => {
+      if (!adapter) {
+        const reading = await readLinkedInSession(connection.userId);
+        problem = reading.problem;
+        return reading.items;
+      }
+      const [projects, posts] = await Promise.all([
+        adapter.fetch({ credentials, displayName: connection.displayName }),
+        fetchLinkedIn(),
+      ]);
+      const items = [...projects, ...posts];
+      if (!target || !isGitHub) return items;
+      const portfolioUrl = `https://github.com/${target.owner}/${target.repo}`.toLowerCase();
+      return items.filter((item) => item.kind !== "project" || item.url?.toLowerCase().replace(/\/$/, "") !== portfolioUrl);
+    };
+    const messages = {
+      collector: "Knowledge Collector checks how your portfolio is built.",
+      code: env.LINKEDIN_MEMBER_READ === "true"
+        ? "Code Master reads GitHub implementation while the LinkedIn connector checks your posts."
+        : "Code Master reads project source, documentation, tests, and releases.",
+      judge: "Judge ranks the evidence and checks what belongs on your portfolio.",
+    };
+    const workflow = isGitHub ? await runPortfolioWorkflow({
+      collect,
+      inspect,
+      settings: settingsOf(connection.user),
+      judge: (item, study) => judgePortfolioItem(item, study, connection.user.targetRole ?? undefined),
+      progress: (step) => prisma.syncLog.update({ where: { id: log.id }, data: { message: messages[step] } }),
+    }) : null;
+    const study = workflow ? workflow.study : await collect();
+    const records = workflow?.decisions ?? (await inspect()).map((item) => ({ item, curation: undefined }));
+    const found: string[] = [];
 
-    for (const item of items) {
-      const result = await ingestItem(connection.userId, connection.id, item, connection.user.targetRole, connection.user);
-      if (result.ingested) upserts += 1;
-      if (result.autoPublished) autoPublished += 1;
+    for (const { item, curation } of records) {
+      const sourceId = item.sourceType === connection.sourceType ? connection.id : null;
+      const id = await ingestItem(connection.userId, sourceId, item, connection.user.targetRole, connection.user, study, curation);
+      if (id) found.push(id);
     }
 
     // One delivery for the whole sync, not one per item.
-    if (autoPublished > 0 && deliveryEnabled(settingsOf(connection.user).mode)) {
+    const settings = settingsOf(connection.user);
+    const autoPublished = await addStrongest(connection.userId, study, found);
+    if ((autoPublished > 0 || (study && settings.mode === "auto")) && deliveryEnabled(settings.mode)) {
       const { enqueueSitePublish } = await import("../queue");
       await enqueueSitePublish(connection.userId, `autopilot:${autoPublished}`);
     }
 
     await prisma.sourceConnection.update({
       where: { id: connectionId },
-      data: { status: "connected", lastSyncedAt: new Date(), lastError: null },
+      data: { status: "connected", lastSyncedAt: new Date(), lastError: problem },
     });
     await prisma.syncLog.update({
       where: { id: log.id },
       data: {
         status: "ok",
-        itemsFound: upserts,
+        itemsFound: found.length,
         finishedAt: new Date(),
-        message: `Ingested ${upserts} of ${items.length} fetched records`,
+        message: !isGitHub ? reason : sourceScan.linkedin === "failed" ? "GitHub completed. LinkedIn posts could not be read."
+          : sourceScan.linkedin === "available" ? "GitHub and LinkedIn scans complete."
+          : "GitHub scan complete.",
       },
     });
     logger.info("sync_complete", {
       connectionId,
       sourceType: connection.sourceType,
-      fetched: items.length,
-      upserts,
+      fetched: records.length,
+      upserts: found.length,
       autoPublished,
       reason,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Sync failed";
-    const reconnect = /401|403|rejected|invalid token|unauthorized/i.test(message);
+    const reconnect = /401|403|rejected|expired|invalid token|unauthorized/i.test(message);
     await prisma.sourceConnection.update({
       where: { id: connectionId },
       data: {
@@ -96,7 +177,6 @@ export async function runConnectionSync(connectionId: string, reason: string) {
   }
 }
 
-export type IngestResult = { ingested: boolean; autoPublished: boolean };
 
 export async function ingestItem(
   userId: string,
@@ -104,11 +184,13 @@ export async function ingestItem(
   item: DiscoveredItem,
   targetRole?: string | null,
   /**
-   * Autopilot settings holder. Passed in by the sync engine, which already
-   * loaded the user; omitted by callers that only want ingestion.
+   * Whose automatic mode applies. Saving never publishes; the caller passes
+   * what was saved to addStrongest, so the best goes first.
    */
-  autopilotUser?: { autopilotMode: string; autopilotMinSignificance: number; autopilotMinConfidence: number }
-): Promise<IngestResult> {
+  autopilotUser?: { autopilotMode: string; autopilotMinSignificance: number; autopilotMinConfidence: number },
+  study?: PortfolioStudy,
+  decision?: CurationResult
+): Promise<string | null> {
   const fingerprint = fingerprintOf(item);
   const payloadHash = sha256(JSON.stringify(item.payload));
   const existing = await prisma.evidence.findUnique({
@@ -116,8 +198,12 @@ export async function ingestItem(
     include: { curation: true },
   });
 
+  // A change at the source can bring a skipped item back for a person to look at, but never past one.
+  if (existing?.status === "rejected" && autopilotUser && settingsOf(autopilotUser).mode === "auto") {
+    return null;
+  }
   if (!shouldReopenRejected(existing?.status, existing?.curation?.payloadHash, payloadHash)) {
-    return { ingested: false, autoPublished: false };
+    return null;
   }
 
   const evidence = await prisma.evidence.upsert({
@@ -147,12 +233,12 @@ export async function ingestItem(
     },
   });
 
-  if (evidence.status === "approved") return { ingested: true, autoPublished: false };
+  if (evidence.status === "approved") return evidence.id;
   if (existing?.curation?.payloadHash === payloadHash && evidence.status !== "pending") {
-    return { ingested: true, autoPublished: false };
+    return evidence.id;
   }
 
-  const curation = await curateItem(item, targetRole || undefined);
+  const curation = decision ?? await judgePortfolioItem(item, study, targetRole || undefined);
   await prisma.curation.upsert({
     where: { evidenceId: evidence.id },
     create: {
@@ -188,13 +274,7 @@ export async function ingestItem(
     },
   });
 
-  // Autopilot only ever acts on a fresh, high-confidence recommendation; see
-  // shouldAutoPublish for the (deliberately strict) conditions.
-  const autoPublished = autopilotUser
-    ? await applyAutopilot(userId, evidence.id, settingsOf(autopilotUser), curation)
-    : false;
-
-  return { ingested: true, autoPublished };
+  return evidence.id;
 }
 
 export function sealCredentials(creds: ConnectionCredentials) {

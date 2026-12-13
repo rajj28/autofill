@@ -1,4 +1,5 @@
 import { Octokit } from "octokit";
+import { siteDeliveryLive } from "../env";
 
 /**
  * Writes a single file into a member's own GitHub repository.
@@ -60,16 +61,29 @@ function friendlyError(error: unknown): RepoWriteError {
 }
 
 /** Verify credentials and access before storing a target. */
+/** An empty `branch` means the repository's default; the one used is returned. */
 export async function verifyRepoAccess(token: string, target: Omit<RepoTarget, "filePath" | "mode">) {
   const octokit = new Octokit({ auth: token });
   try {
     const repo = await octokit.rest.repos.get({ owner: target.owner, repo: target.repo });
-    if (!repo.data.permissions?.push) {
-      throw new RepoWriteError("The token can read this repository but cannot write to it.", 403);
+    // Test mode only ever asks for read access.
+    if (siteDeliveryLive) {
+      if (token.startsWith("ghs_")) {
+        // GitHub reports push: false for every App token, whatever it may do. Its permission is checked when it is
+        // made; here, that it covers this repository, because any token can read a public one.
+        const covered = await octokit.paginate(octokit.rest.apps.listReposAccessibleToInstallation, { per_page: 100 });
+        if (!covered.some(({ id }) => id === repo.data.id)) {
+          throw new RepoWriteError("The GitHub App wasn’t given this repository. Add it in the app’s settings on GitHub.", 403);
+        }
+      } else if (!repo.data.permissions?.push) {
+        throw new RepoWriteError("The token can read this repository but cannot write to it.", 403);
+      }
     }
     // Confirm the branch exists now rather than failing on the first publish.
-    await octokit.rest.repos.getBranch({ owner: target.owner, repo: target.repo, branch: target.branch });
+    const branch = target.branch || repo.data.default_branch;
+    await octokit.rest.repos.getBranch({ owner: target.owner, repo: target.repo, branch });
     return {
+      branch,
       defaultBranch: repo.data.default_branch,
       private: repo.data.private,
       htmlUrl: repo.data.html_url,
@@ -127,12 +141,18 @@ export async function readRepoFile(
   }
 }
 
+/** The last check before anything is written, whichever route led here. */
+export function assertDeliveryLive() {
+  if (!siteDeliveryLive) throw new RepoWriteError("Test mode: nothing is sent to GitHub.", 403);
+}
+
 export async function writePortfolioFile(
   token: string,
   target: RepoTarget,
   content: string,
   commitMessage: string
 ): Promise<WriteResult> {
+  assertDeliveryLive();
   const octokit = new Octokit({ auth: token });
   const encoded = Buffer.from(content, "utf8").toString("base64");
 
@@ -190,7 +210,7 @@ export async function writePortfolioFile(
       head,
       base: target.branch,
       body: [
-        "Automated portfolio sync from Provenance.",
+        "Automated portfolio sync from Autofill.",
         "",
         `Updates \`${target.filePath}\` with the items you approved.`,
         "Only this file is changed. Merge when you are happy with it.",

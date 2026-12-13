@@ -1,40 +1,35 @@
-import { requireUser } from "@/lib/session";
-import { Card } from "@/components/ui";
-import { ProfileForm } from "@/components/profile-form";
+import type { Metadata } from "next";
 import { AutopilotForm } from "@/components/autopilot-form";
+import { ProfileForm } from "@/components/profile-form";
+import { PageTitle } from "@/components/ui";
 import { settingsOf } from "@/lib/portfolio/autopilot";
+import { requireUser } from "@/lib/session";
+
+export const metadata: Metadata = { title: "Settings" };
 
 export default async function SettingsPage() {
   const user = await requireUser();
-  const autopilot = settingsOf(user);
   return (
-    <div className="space-y-6">
-      <div>
-        <p className="text-xs uppercase tracking-[0.2em] text-copper-deep">Settings</p>
-        <h1 className="serif mt-2 text-4xl">Narrative and access</h1>
-        <p className="mt-2 max-w-2xl text-ink-soft">
-          Target role changes ranking, not the facts. Disconnect sources from the Sources page. Tokens are stored
-          encrypted and never shown again.
-        </p>
+    <>
+      <PageTitle title="Settings" />
+      <div className="max-w-lg space-y-9">
+        <section>
+          <h2 className="mb-2.5 px-1">When something new is found</h2>
+          <div className="panel">
+            <div className="py-5">
+              <AutopilotForm {...settingsOf(user)} />
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2 className="mb-2.5 px-1">Profile</h2>
+          <div className="panel">
+            <div className="py-5">
+              <ProfileForm user={user} />
+            </div>
+          </div>
+        </section>
       </div>
-      <Card className="max-w-xl">
-        <h2 className="serif text-2xl">Autopilot</h2>
-        <p className="mt-1 text-sm text-ink-soft">
-          How much this runs without you. Every automatic action is logged and reversible — an auto-published item is
-          identical to one you approved by hand, and you can edit or unpublish it at any time.
-        </p>
-        <div className="mt-4">
-          <AutopilotForm
-            mode={autopilot.mode}
-            minSignificance={autopilot.minSignificance}
-            minConfidence={autopilot.minConfidence}
-          />
-        </div>
-      </Card>
-
-      <Card className="max-w-xl">
-        <ProfileForm user={user} />
-      </Card>
-    </div>
+    </>
   );
 }

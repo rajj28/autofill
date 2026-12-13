@@ -21,11 +21,11 @@ model User {
   publicPortfolio Boolean @default(true)
 
   /// Autopilot: how much the system may do without the member.
-  ///   "review" (default) — everything waits for approval
-  ///   "auto"             — items clearing the thresholds below publish themselves
+  ///   "review"           — everything waits for approval
+  ///   "auto" (default)   — items clearing the thresholds below publish themselves
   ///   "draft"            — items still wait for approval, and delivery to the
   ///                        member's own website is paused entirely
-  autopilotMode            String   @default("review")
+  autopilotMode            String   @default("auto")
   autopilotMinSignificance Int      @default(70)
   autopilotMinConfidence   Int      @default(70)
   createdAt                DateTime @default(now())
@@ -36,9 +36,51 @@ model User {
   portfolioItems  PortfolioItem[]
   syncLogs        SyncLog[]
   linkedinAccount LinkedinAccount?
+  linkedinSession LinkedinSession?
   linkedinPosts   LinkedinPost[]
+  workspaceIntegration WorkspaceIntegration?
+  workspaceDocuments   WorkspaceDocument[]
   siteTarget      SiteTarget?
+  siteDatabase    SiteDatabase?
+  githubInstall   GithubInstallation?
   sitePublishes   SitePublish[]
+}
+
+model WorkspaceIntegration {
+  userId             String   @id
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider           String
+  status             String   @default("ACTIVE")
+  revision           String
+  encryptedPrimary   String
+  encryptedSecondary String?
+  nextSyncAt         DateTime @default(now())
+  leaseUntil         DateTime?
+  lastSyncedAt       DateTime?
+  lastError          String?
+  updatedAt          DateTime @updatedAt
+
+  @@index([status, nextSyncAt])
+}
+
+model WorkspaceDocument {
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider         String
+  kind             String
+  externalId       String
+  contentHash      String
+  title            String
+  body             String
+  source           Json
+  url              String?
+  occurredAt       DateTime?
+  passedToAgent    Boolean  @default(false)
+  updatedAt        DateTime @updatedAt
+
+  @@id([userId, provider, kind, externalId])
+  @@index([userId, provider, kind, passedToAgent])
+  @@index([userId, provider, kind, contentHash])
 }
 
 /// A user's own website, which this app writes the portfolio payload into.
@@ -62,7 +104,9 @@ model SiteTarget {
   /// "append" — add rows to the content file their site ALREADY renders,
   ///            in that file's own field names, append-only
   strategy        String    @default("file")
-  encryptedToken  String
+  websiteUrl      String?
+  study           Json?
+  encryptedToken  String?
   /// Hash of the last payload written, so an unchanged portfolio does not
   /// produce an empty commit on every sync.
   lastContentHash String?
@@ -70,11 +114,37 @@ model SiteTarget {
   lastCommitUrl   String?
   lastPublishedAt DateTime?
   lastError       String?
+  /// Set while one update to the website runs, so two never overlap.
+  publishingUntil DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 }
 
 /// Audit trail of writes into a member's own repository.
+/// The database a member's website reads its projects from, connected with their permission.
+/// Only read, to learn what is already on the site; nothing is ever written to it.
+model SiteDatabase {
+  id           String    @id @default(cuid())
+  userId       String    @unique
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// postgres or mongodb
+  kind         String
+  /// Shown to the member; the full connection string is only stored encrypted.
+  host         String
+  encryptedUrl String
+  /// When the member gave permission to read it.
+  allowedAt    DateTime
+  /// The table or collection with the projects, and its fields.
+  table        String?
+  fields       Json?
+  /// Titles and links found in it, so the agents don't add a project twice.
+  entries      Json?
+  checkedAt    DateTime?
+  lastError    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
 model SitePublish {
   id        String   @id @default(cuid())
   userId    String
@@ -85,6 +155,8 @@ model SitePublish {
   commitSha String?
   url       String?
   message   String?
+  /// Each entry added and its exact text (see lib/site/undo.ts), so it can be undone.
+  changes   Json?
   createdAt DateTime @default(now())
 
   @@index([userId, createdAt(sort: Desc)])
@@ -109,6 +181,34 @@ model LinkedinAccount {
   lastError            String?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
+
+  @@index([expiresAt])
+}
+
+/// A LinkedIn browser session imported from Cookie-Editor.
+///
+/// Reading a member's posts through LinkedIn's public API requires the
+/// partner-restricted r_member_social scope, which self-serve apps cannot get.
+/// This model stores the member's own signed-in browser session instead, so the
+/// scanner can read the posts they can already see. It is deliberately separate
+/// from LinkedinAccount: the OAuth token there is only used for publishing.
+///
+/// The cookie header and CSRF token are encrypted with APP_ENCRYPTION_KEY and
+/// are never sent back to the browser.
+model LinkedinSession {
+  id               String   @id @default(cuid())
+  userId           String   @unique
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName      String?
+  publicId         String?
+  profileUrn       String?
+  memberId         String?
+  encryptedCookies String
+  expiresAt        DateTime
+  verifiedAt       DateTime?
+  lastError        String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   @@index([expiresAt])
 }
@@ -238,4 +338,18 @@ model SyncLog {
   finishedAt   DateTime?
 
   @@index([userId, createdAt(sort: Desc)])
+}
+
+/// A member's installation of the platform's GitHub App. This is what lets a
+/// member grant write access to ONE repository with a click, instead of
+/// creating and pasting a personal access token. The ownership of the
+/// installation is verified against GitHub at link time (see the callback).
+model GithubInstallation {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  installationId Int
+  accountLogin   String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 }

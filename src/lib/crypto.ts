@@ -5,24 +5,24 @@ import { env } from "./env";
 // human-pasteable passphrase and guarantees the 32 bytes AES-256 needs. env.ts
 // refuses placeholder/short secrets in production, so the old silent
 // "dev-only-insecure-key" fallback is gone.
-function key(): Buffer {
-  return createHash("sha256").update(env.APP_ENCRYPTION_KEY).digest();
+function key(secret: string): Buffer {
+  return createHash("sha256").update(secret).digest();
 }
 
-export function encryptSecret(plaintext: string): string {
+export function encryptSecret(plaintext: string, secret = env.APP_ENCRYPTION_KEY): string {
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key(), iv);
+  const cipher = createCipheriv("aes-256-gcm", key(secret), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return Buffer.concat([iv, tag, encrypted]).toString("base64");
 }
 
-export function decryptSecret(payload: string): string {
+export function decryptSecret(payload: string, secret = env.APP_ENCRYPTION_KEY): string {
   const buf = Buffer.from(payload, "base64");
   const iv = buf.subarray(0, 12);
   const tag = buf.subarray(12, 28);
   const data = buf.subarray(28);
-  const decipher = createDecipheriv("aes-256-gcm", key(), iv);
+  const decipher = createDecipheriv("aes-256-gcm", key(secret), iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
 }

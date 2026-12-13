@@ -1,7 +1,7 @@
 "use client";
 
 import { updateProfileAction } from "@/app/actions";
-import { Button, Field } from "@/components/ui";
+import { Button, Field, Notice } from "@/components/ui";
 import { useActionState } from "react";
 
 type Profile = {
@@ -16,27 +16,31 @@ type Profile = {
 
 export function ProfileForm({ user }: { user: Profile }) {
   const [state, action, pending] = useActionState(
-    async (_prev: { error?: string; ok?: boolean } | null, formData: FormData) =>
-      updateProfileAction(formData),
+    async (_prev: { error?: string; ok?: boolean } | null, formData: FormData) => updateProfileAction(formData),
     null
   );
 
   return (
     <form action={action} className="space-y-4">
-      <Field name="name" label="Name" defaultValue={user.name || ""} />
-      <Field name="slug" label="Public URL slug" defaultValue={user.slug} />
-      <Field name="headline" label="Headline" defaultValue={user.headline || ""} placeholder="Backend engineer building evidence-backed systems" />
-      <Field name="targetRole" label="Target role" defaultValue={user.targetRole || ""} placeholder="AI internship, backend engineering…" />
+      <Field name="name" label="Name" autoComplete="name" defaultValue={user.name || ""} />
+      <Field name="headline" label="Headline" defaultValue={user.headline || ""} placeholder="Backend engineer" />
+      <Field name="bio" label="About you" textarea defaultValue={user.bio || ""} />
       <Field name="location" label="Location" defaultValue={user.location || ""} />
-      <Field name="bio" label="Bio" textarea defaultValue={user.bio || ""} />
-      <label className="flex items-center gap-2 text-sm text-ink-soft">
+      <Field
+        name="targetRole"
+        label="Job you’re aiming for"
+        defaultValue={user.targetRole || ""}
+        hint="Work that fits this role is suggested first."
+      />
+      <Field name="slug" label="Public page address" defaultValue={user.slug} hint={`/p/${user.slug}`} />
+      <label className="flex items-center gap-2">
         <input type="checkbox" name="publicPortfolio" defaultChecked={user.publicPortfolio} />
-        Public portfolio page
+        Anyone can see my public page
       </label>
-      {state?.error ? <p className="text-sm text-[#9b2c2c]">{state.error}</p> : null}
-      {state?.ok ? <p className="text-sm text-pine">Saved.</p> : null}
+      {state?.error ? <Notice tone="bad">{state.error}</Notice> : null}
+      {state?.ok ? <Notice>Saved.</Notice> : null}
       <Button type="submit" disabled={pending}>
-        {pending ? "Saving…" : "Save profile"}
+        {pending ? "Saving…" : "Save"}
       </Button>
     </form>
   );

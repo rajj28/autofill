@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
+import { withDeadline } from "@/lib/deadline";
 import { prisma } from "@/lib/db";
 import { enqueueManySourceSyncs } from "@/lib/queue";
-import { env } from "@/lib/env";
+import { env, inlineSync } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
 import { logger } from "@/lib/logger";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+/** Leave headroom under maxDuration for the response and the last sync's tail. */
+const INLINE_BUDGET_MS = 45_000;
 
 export async function GET(request: NextRequest) {
   const header = request.headers.get("authorization") || "";
@@ -18,6 +22,20 @@ export async function GET(request: NextRequest) {
     where: {
       status: { in: ["connected", "error"] },
       OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: staleBefore } }],
+      AND: [{
+        // Someone's own LinkedIn session is read once a day at most.
+        OR: [
+          { sourceType: { not: "linkedin" } },
+          { lastSyncedAt: null },
+          { lastSyncedAt: { lt: new Date(Date.now() - 20 * 3_600_000) } },
+        ],
+      }, {
+        OR: [
+          { sourceType: { not: "github" } },
+          { lastSyncedAt: { not: null } },
+          { user: { siteTarget: { isNot: null } } },
+        ],
+      }],
     },
     select: { id: true },
     orderBy: { lastSyncedAt: { sort: "asc", nulls: "first" } },
@@ -25,6 +43,28 @@ export async function GET(request: NextRequest) {
   });
 
   if (connections.length === 0) return NextResponse.json({ queued: 0, skipped: 0 });
+
+  // Serverless (SYNC_MODE=inline): no queue exists, so sync here, oldest
+  // first, and stop before the function's time limit. Whatever is left is
+  // still the stalest set on the next tick, so nothing is starved.
+  if (inlineSync) {
+    const { runConnectionSync } = await import("@/lib/sync/engine");
+    const deadline = Date.now() + INLINE_BUDGET_MS;
+    // Work inside a sync (such as writing to a website) must end before the function does.
+    const hardStop = Date.now() + maxDuration * 1000 - 5_000;
+    let synced = 0;
+    let failed = 0;
+    for (const { id } of connections) {
+      if (Date.now() > deadline) break;
+      try {
+        await withDeadline(hardStop, () => runConnectionSync(id, "cron"));
+        synced += 1;
+      } catch {
+        failed += 1; // recorded on the connection by runConnectionSync
+      }
+    }
+    return NextResponse.json({ synced, failed, remaining: connections.length - synced - failed });
+  }
 
   // Deliberately NOT enqueueSourceSync: that helper falls back to running the
   // sync inline when Redis is down, which is right for a single user action but

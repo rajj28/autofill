@@ -1,5 +1,5 @@
 /**
- * Provenance portfolio embed.
+ * Autofill portfolio embed.
  *
  * Usage on any website, any framework:
  *

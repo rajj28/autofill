@@ -110,6 +110,12 @@ export const KIND_LABELS: Record<EvidenceKind, string> = {
   achievement: "Achievement",
 };
 
+/** A degree is kept with the credentials, but nobody calls it a certification. */
+export function kindLabel(kind: string, payload?: unknown): string {
+  if ((payload as { education?: unknown } | null | undefined)?.education === true) return "Education";
+  return isEvidenceKind(kind) ? KIND_LABELS[kind] : kind;
+}
+
 export const ALL_KINDS = Object.keys(BY_KIND) as EvidenceKind[];
 
 export function isEvidenceKind(value: string): value is EvidenceKind {

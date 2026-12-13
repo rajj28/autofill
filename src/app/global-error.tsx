@@ -7,15 +7,15 @@
 export default function GlobalError({ error, retry }: { error: Error & { digest?: string }; retry: () => void }) {
   return (
     <html lang="en">
-      <body style={{ fontFamily: "system-ui, sans-serif", padding: "4rem 1.5rem", textAlign: "center" }}>
-        <title>Something went wrong</title>
-        <h1 style={{ fontSize: "1.5rem", marginBottom: "0.5rem" }}>Something went wrong</h1>
+      <body style={{ fontFamily: "system-ui, sans-serif", maxWidth: "28rem", margin: "0 auto", padding: "6rem 1.25rem", color: "#1a1a1a", background: "#fff" }}>
+        <title>This page didn’t load</title>
+        <h1 style={{ fontSize: "1.5rem", marginBottom: "0.5rem" }}>This page didn’t load</h1>
         <p style={{ color: "#666", marginBottom: "1.5rem" }}>
-          The application failed to render.{error.digest ? ` Reference: ${error.digest}` : ""}
+          Try again in a moment.{error.digest ? ` Reference: ${error.digest}` : ""}
         </p>
         <button
           onClick={() => retry()}
-          style={{ padding: "0.5rem 1.25rem", borderRadius: "999px", border: "1px solid #ccc", cursor: "pointer" }}
+          style={{ padding: "0.5rem 0.9rem", borderRadius: "5px", border: 0, background: "#1a1a1a", color: "#fff", cursor: "pointer" }}
         >
           Try again
         </button>

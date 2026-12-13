@@ -1,7 +1,8 @@
 import { Queue, QueueEvents } from "bullmq";
 import IORedis from "ioredis";
 import { logger } from "./logger";
-import { env } from "./env";
+import { env, inlineSync } from "./env";
+import { currentDeadline, withDeadline } from "./deadline";
 
 export function createRedis() {
   return new IORedis(env.REDIS_URL, {
@@ -35,6 +36,16 @@ export function getSyncQueue() {
 }
 
 export const SITE_QUEUE = "site-publish";
+
+export async function enqueueWorkspaceSync(userId: string, revision: string) {
+  if (inlineSync) {
+    const { syncUserWorkspace } = await import("../workers/syncWorker");
+    return syncUserWorkspace(userId, revision);
+  }
+  const syncQueue = getSyncQueue();
+  const jobId = "workspace-" + userId + "-" + revision + "-" + Math.floor(Date.now() / 60_000);
+  await withTimeout(syncQueue.add("workspace-sync", { userId, revision }, { jobId }), "Workspace sync enqueue");
+}
 
 export function getSiteQueue() {
   if (!siteQueue) {
@@ -82,6 +93,11 @@ export function jobIdFor(connectionId: string, at = Date.now()) {
  * batch callers (see the cron route), which must not run syncs in-request.
  */
 export async function enqueueSourceSync(connectionId: string, reason: string) {
+  if (inlineSync) {
+    const { runConnectionSync } = await import("./sync/engine");
+    await runConnectionSync(connectionId, reason);
+    return;
+  }
   try {
     const syncQueue = getSyncQueue();
     await withTimeout(
@@ -129,6 +145,30 @@ export async function enqueueManySourceSyncs(connectionIds: string[], reason: st
  * approval or a manual "Publish now" picks it up.
  */
 export async function enqueueSitePublish(userId: string, reason: string) {
+  if (inlineSync) {
+    // No worker exists. The site agents can take most of a minute, so inside a
+    // request they run after the response is sent, within the same deadline;
+    // elsewhere (scripts, tests) they run now. A failure is recorded on the
+    // SiteTarget by publishToSite and must not fail the approval that caused it.
+    const deadline = currentDeadline();
+    const run = async () => {
+      try {
+        const { publishToSite } = await import("./site/publish");
+        await (deadline ? withDeadline(deadline, () => publishToSite(userId, reason)) : publishToSite(userId, reason));
+        return true;
+      } catch (error) {
+        logger.warn("site_publish_inline_failed", { userId, error: error instanceof Error ? error.message : "unknown" });
+        return false;
+      }
+    };
+    try {
+      const { after } = await import("next/server");
+      after(run);
+      return true;
+    } catch {
+      return run();
+    }
+  }
   try {
     const queue = getSiteQueue();
     await withTimeout(

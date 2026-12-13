@@ -34,7 +34,7 @@ const ALIASES: Record<CanonicalField, string[]> = {
   title: ["title", "name", "heading", "label", "project", "projectname"],
   description: ["description", "summary", "excerpt", "blurb", "subtitle", "desc", "detail", "details", "body", "text"],
   url: ["url", "link", "href", "website", "homepage", "demo", "live", "liveurl", "repo", "repository", "github"],
-  date: ["date", "publishedat", "published", "year", "createdat", "created", "when", "time"],
+  date: ["date", "publishedat", "published", "year", "createdat", "created", "when", "time", "dates", "period"],
   tags: ["tags", "skills", "tech", "technologies", "stack", "topics", "keywords", "categories", "labels"],
   role: ["role", "position", "jobtitle", "company", "organization", "org", "employer"],
   source: ["source", "platform", "via", "origin"],
@@ -71,7 +71,9 @@ export function inferSchema(rows: unknown[]): InferredSchema | null {
       for (const key of keys) {
         if (claimed.has(key)) continue;
         const norm = normalizeKey(key);
-        const index = aliases.indexOf(norm);
+        let index = aliases.indexOf(norm);
+        // `projectDesc` is a description, as `projectName` is a title.
+        if (index === -1 && strength === 1) index = aliases.indexOf(norm.replace(/^(?:project|item|post|job|entry)(?=[a-z]{3})/, ""));
         if (index === -1) continue;
         // Pass 0 takes only the primary alias; pass 1 accepts the rest.
         if (strength === 0 && index !== 0) continue;
@@ -117,6 +119,9 @@ function valueFor(field: CanonicalField, item: PayloadItem): unknown {
  * change a column's type. A site whose `date` is the number 2026 must keep
  * getting a number, or its sort or format helper breaks.
  */
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTH = /^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{4}/i;
+
 function coerceToSampleType(value: unknown, samples: unknown[]): unknown {
   const sample = samples.find((s) => s !== undefined && s !== null);
   if (sample === undefined || value === null || value === undefined) return value;
@@ -137,8 +142,18 @@ function coerceToSampleType(value: unknown, samples: unknown[]): unknown {
   if (typeof sample === "string" && typeof value === "string") {
     // A date column stored as "2026" rather than a full ISO string.
     const allYears = samples.every((s) => typeof s === "string" && /^\d{4}$/.test(s));
-    const iso = /^(\d{4})-\d{2}-\d{2}/.exec(value);
+    const iso = /^(\d{4})-(\d{2})-\d{2}/.exec(value);
     if (allYears && iso) return iso[1];
+    if (iso && samples.length && samples.every((s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s))) return value.slice(0, 10);
+    // Spans such as "2023 - Present" or "Jan 2024 - Feb 2024": write the start in the same style.
+    const present = samples.filter((s): s is string => typeof s === "string" && s !== "");
+    if (iso && present.length && present.every((s) => /^\d{4}(?![-\d/.])/.test(s))) return iso[1];
+    const months = present.map((s) => MONTH.exec(s)?.[1]);
+    if (iso && present.length && months.every(Boolean)) {
+      const name = MONTHS[Number(iso[2]) - 1];
+      const long = months.every((month) => month!.length > 3 && MONTHS.some((full) => full.toLowerCase() === month!.toLowerCase()));
+      return `${long ? name : name.slice(0, 3)} ${iso[1]}`;
+    }
   }
   return value;
 }

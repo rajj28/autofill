@@ -1,61 +1,64 @@
+import { Globe, MessageCircle, Plug } from "lucide-react";
 import Link from "next/link";
+import { redirect } from "next/navigation";
+import { Button } from "@/components/ui";
+import { APP_NAME } from "@/lib/brand";
 import { optionalUser } from "@/lib/session";
+import { findConnectorSetup } from "@/lib/sources/setup";
+import { authPageHref, findWorkspaceView, workspaceHref } from "@/lib/workspace";
 
-export default async function HomePage() {
-  const user = await optionalUser();
+const STEPS = [
+  [Globe, "Connect your website", "Point it at the GitHub repository your portfolio is built from."],
+  [Plug, "Connect your work", "GitHub, GitLab, npm, PyPI, Dev.to, arXiv, ORCID or Kaggle."],
+  [MessageCircle, "Leave the rest to the agent", "It adds your strongest new work to your site and tells you. Don’t like something? Say “undo”."],
+] as const;
+
+export default async function HomePage({ searchParams }: PageProps<"/">) {
+  const [user, params] = await Promise.all([optionalUser(), searchParams]);
+  // Older links and bookmarks put the whole workspace on "/" behind ?view= and ?setup=.
+  const setup = findConnectorSetup(params.setup)?.id;
+  const view = findWorkspaceView(params.view);
+  if (user) redirect(setup ? workspaceHref("sources", { setup }) : workspaceHref(view ?? "overview"));
+  if (setup || view) redirect(authPageHref("login", { setup, view }));
+
   return (
-    <div className="min-h-screen">
-      <header className="mx-auto flex max-w-6xl items-center justify-between px-5 py-5">
-        <span className="serif text-2xl">Provenance</span>
-        <div className="flex items-center gap-3 text-sm">
-          {user ? (
-            <Link href="/app" className="rounded-full bg-copper px-4 py-2 text-paper">
-              Open dashboard
-            </Link>
-          ) : (
-            <>
-              <Link href="/login" className="text-ink-soft hover:text-ink">
-                Sign in
-              </Link>
-              <Link href="/signup" className="rounded-full bg-copper px-4 py-2 text-paper">
-                Start free
-              </Link>
-            </>
-          )}
-        </div>
+    <div className="mx-auto max-w-2xl px-5">
+      <header className="flex items-center justify-between py-5">
+        <span className="font-semibold">{APP_NAME}</span>
+        <Link href="/login" className="link text-sm">
+          Sign in
+        </Link>
       </header>
 
-      <section className="mx-auto max-w-4xl px-5 pb-8 pt-16 text-center">
-        <p className="text-xs uppercase tracking-[0.22em] text-copper-deep">Professional evidence engine</p>
-        <h1 className="serif mt-5 text-5xl leading-[1.05] sm:text-7xl">
-          A portfolio that updates itself from the work you already did.
-        </h1>
-        <p className="mx-auto mt-6 max-w-2xl text-lg text-ink-soft">
-          Connect the places your work lives. We discover what is actually significant, explain why it
-          matters, and wait for your approval before anything is published.
+      <main className="pt-16 pb-24 sm:pt-24">
+        <h1 className="text-[32px] sm:text-[38px]">Your portfolio is out of date.</h1>
+        <p className="mt-4 max-w-lg text-[17px] text-soft">
+          {APP_NAME} finds the projects, packages and articles you’ve already published and adds them to the website
+          you already have.
         </p>
-        <div className="mt-8 flex justify-center gap-3">
-          <Link href="/signup" className="rounded-full bg-ink px-5 py-3 text-sm text-paper">
-            Connect a source
-          </Link>
-          <Link href="/login" className="rounded-full border border-ink/15 px-5 py-3 text-sm">
-            I already have an account
-          </Link>
+        <div className="mt-7">
+          <Button href="/signup">Create an account</Button>
         </div>
-      </section>
 
-      <section className="mx-auto grid max-w-6xl gap-4 px-5 pb-20 md:grid-cols-3">
-        {[
-          ["Connect", "GitHub first, plus GitLab, npm, PyPI, Dev.to, Hashnode, arXiv, ORCID, and Kaggle."],
-          ["Understand", "Stars are not a career. We score substance, skip typo PRs, and keep provenance."],
-          ["Approve", "Nothing important publishes without you. Rejected items stay rejected unless the evidence changes."],
-        ].map(([title, body]) => (
-          <article key={title} className="rounded-[28px] border border-ink/10 bg-white/55 p-6">
-            <h2 className="serif text-3xl">{title}</h2>
-            <p className="mt-3 text-sm leading-6 text-ink-soft">{body}</p>
-          </article>
-        ))}
-      </section>
+        <ol className="panel mt-16">
+          {STEPS.map(([Icon, title, body]) => (
+            <li key={title} className="flex gap-3.5 py-4">
+              <Icon size={18} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0 text-accent" />
+              <div>
+                <h2 className="text-[15px]">{title}</h2>
+                <p className="text-soft">{body}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+
+        <p className="mt-6 text-sm text-soft">
+          It only adds entries. Your design, components and existing content stay as they are.{" "}
+          <a href="https://github.com/rajj28/autofill" className="link">
+            Source code
+          </a>
+        </p>
+      </main>
     </div>
   );
 }

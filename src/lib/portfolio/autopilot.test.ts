@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shouldAutoPublish, deliveryEnabled, isAutopilotMode, settingsOf, AUTOPILOT_MODES } from "./autopilot";
+import { publicText, shouldAutoPublish, deliveryEnabled, isAutopilotMode, settingsOf, AUTOPILOT_MODES } from "./autopilot";
 
 const settings = { mode: "auto" as const, minSignificance: 70, minConfidence: 70 };
 const good = { recommendation: "add", significance: 85, confidence: 90, uncertainFields: [] };
@@ -64,5 +64,30 @@ describe("settings", () => {
 
   it("exposes exactly the three documented modes", () => {
     expect(AUTOPILOT_MODES.map((m) => m.value)).toEqual(["auto", "review", "draft"]);
+  });
+});
+
+describe("publicText", () => {
+  const repo = { kind: "project", sourceType: "github", title: "me/tool", summary: null as string | null, payload: {} };
+  const why = "Public repository with 0 stars, 0 forks.";
+  const old = { model: "heuristic-v1", whyItMatters: why, suggestedDescription: why, potentialImpact: "Impact is inferred only from visible source metadata." };
+
+  it("never publishes the scorer's notes", () => {
+    expect(publicText(repo, old)).toEqual({ summary: "", description: "Project on GitHub", impact: null });
+    expect(publicText({ ...repo, summary: "A CLI." }, { ...old, suggestedDescription: `A CLI. ${why}` })).toEqual({
+      summary: "A CLI.",
+      description: "A CLI.",
+      impact: null,
+    });
+  });
+
+  it("keeps wording a model wrote for the entry", () => {
+    const written = { ...old, model: "gpt", suggestedDescription: "A fast CLI.", potentialImpact: "Used in CI." };
+    expect(publicText(repo, written)).toEqual({ summary: "", description: "A fast CLI.", impact: "Used in CI." });
+  });
+
+  it("always has a description", () => {
+    expect(publicText({ ...repo, sourceType: "manual", kind: "certification", payload: { issuer: "Coursera" } }, null).description).toMatch(/, Coursera$/);
+    expect(publicText({ ...repo, kind: "contribution", title: "Fix race in pool" }, null).description).toBe("Fix race in pool");
   });
 });

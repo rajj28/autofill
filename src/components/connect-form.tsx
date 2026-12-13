@@ -2,17 +2,17 @@
 
 import { useActionState } from "react";
 import { connectSourceAction } from "@/app/actions";
-import { Button, Field } from "@/components/ui";
+import { Button, Field, Notice } from "@/components/ui";
 import type { SourceCatalogEntry } from "@/lib/sources/types";
 
-export function ConnectForm({ source }: { source: SourceCatalogEntry }) {
+export function ConnectForm({ source }: { source: Pick<SourceCatalogEntry, "type" | "fields"> }) {
   const [state, action, pending] = useActionState(
-    async (_prev: { error?: string } | null, formData: FormData) => connectSourceAction(formData),
+    async (_prev: { error?: string; ok?: boolean } | null, formData: FormData) => connectSourceAction(formData),
     null
   );
 
   return (
-    <form action={action} className="mt-4 space-y-3">
+    <form action={action} className="max-w-md space-y-3">
       <input type="hidden" name="sourceType" value={source.type} />
       {source.fields.map((field) => (
         <Field
@@ -21,12 +21,11 @@ export function ConnectForm({ source }: { source: SourceCatalogEntry }) {
           label={field.label}
           type={field.secret ? "password" : "text"}
           placeholder={field.placeholder}
+          autoComplete="off"
         />
       ))}
-      {state?.error ? <p className="text-sm text-[#9b2c2c]">{state.error}</p> : null}
-      {state && "ok" in state && state.ok ? (
-        <p className="text-sm text-pine">Connected. Sync is running.</p>
-      ) : null}
+      {state?.error ? <Notice tone="bad">{state.error}</Notice> : null}
+      {state?.ok ? <Notice>Connected. Looking for your work now.</Notice> : null}
       <Button type="submit" disabled={pending}>
         {pending ? "Connecting…" : "Connect"}
       </Button>
